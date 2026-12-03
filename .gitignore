@@ -1,0 +1,9 @@
+/target/
+/.ref/
+/.abide/
+/dist/
+/nodemgt-runner/nodemgt-runner
+/nodemgt-runner/nodemgt-runner.exe
+/nodemgt-runner/lite-agent
+/nodemgt-runner/lite-agent.exe
+*.bak
