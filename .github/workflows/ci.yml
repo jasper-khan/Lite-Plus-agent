@@ -45,27 +45,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - goos: linux
+          - name: linux-amd64
+            goos: linux
             goarch: amd64
             rust_target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
             install_musl: true
-          - goos: linux
+          - name: linux-arm64
+            goos: linux
             goarch: arm64
             rust_target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
             install_musl: true
-          - goos: darwin
-            goarch: arm64
-            rust_target: aarch64-apple-darwin
+          - name: darwin
+            goos: darwin
+            goarch: "arm64 amd64"
+            rust_target: "aarch64-apple-darwin,x86_64-apple-darwin"
             runner: macos-latest
             install_musl: false
-          - goos: darwin
-            goarch: amd64
-            rust_target: x86_64-apple-darwin
-            runner: macos-latest
-            install_musl: false
-          - goos: windows
+          - name: windows-amd64
+            goos: windows
             goarch: amd64
             rust_target: x86_64-pc-windows-msvc
             runner: windows-latest
@@ -85,7 +84,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.rust_target }}
+          key: ${{ matrix.name }}
 
       - uses: actions/setup-go@v5
         with:
@@ -96,20 +95,25 @@ jobs:
         shell: bash
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
-          bash scripts/build-release.sh \
-            --goos "${{ matrix.goos }}" \
-            --goarch "${{ matrix.goarch }}" \
-            --rust-target "${{ matrix.rust_target }}" \
-            --version "0.2.2.2+${SHORT_SHA}" \
-            --repo "${{ github.repository }}" \
-            --out-dir dist
+          if [[ "${{ matrix.goos }}" == "darwin" ]]; then
+            bash scripts/build-release.sh --goos darwin --goarch arm64 --rust-target aarch64-apple-darwin --version "0.2.2.2+${SHORT_SHA}" --repo "${{ github.repository }}" --out-dir dist
+            bash scripts/build-release.sh --goos darwin --goarch amd64 --rust-target x86_64-apple-darwin --version "0.2.2.2+${SHORT_SHA}" --repo "${{ github.repository }}" --out-dir dist
+          else
+            bash scripts/build-release.sh \
+              --goos "${{ matrix.goos }}" \
+              --goarch "${{ matrix.goarch }}" \
+              --rust-target "${{ matrix.rust_target }}" \
+              --version "0.2.2.2+${SHORT_SHA}" \
+              --repo "${{ github.repository }}" \
+              --out-dir dist
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Lite-Plus-agent-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: Lite-Plus-agent-${{ matrix.name }}
           path: |
-            dist/Lite-Plus-agent-${{ matrix.goos }}-${{ matrix.goarch }}*
-            dist/nodemgt-runner-${{ matrix.goos }}-${{ matrix.goarch }}*
-            dist/Lite-Plus-agent-bundle-${{ matrix.goos }}-${{ matrix.goarch }}.*
-            dist/SHA256SUMS-${{ matrix.goos }}-${{ matrix.goarch }}.txt
+            dist/Lite-Plus-agent-${{ matrix.goos }}-*
+            dist/nodemgt-runner-${{ matrix.goos }}-*
+            dist/Lite-Plus-agent-bundle-${{ matrix.goos }}-*
+            dist/SHA256SUMS-${{ matrix.goos }}-*.txt
           if-no-files-found: error
