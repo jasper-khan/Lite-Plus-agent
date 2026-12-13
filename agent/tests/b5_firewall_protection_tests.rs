@@ -1050,3 +1050,43 @@ async fn test_b5_audit_fixes_parse_lf_watchdog_no_fallback_journal_timeout_and_a
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_external_audit_agent_fixes_path_utf8_and_firewall_serial_order() {
+    use lite_plus_agent::protection::normalize_path;
+    use lite_plus_agent::server::firewall_rpc::enqueue_firewall_serialized;
+    use std::sync::{Arc, Mutex};
+
+    // ag-6-1: invalid percent escape followed by multi-byte UTF-8 must return Err, never panic
+    for bad in ["/%日", "/%€x", "/%é", "/%zz", "/%1", "/%"] {
+        let err = normalize_path(bad).expect_err(&format!("expected error for {bad}"));
+        assert!(err.contains("invalid URL escape"), "unexpected err for {bad}: {err}");
+    }
+    assert_eq!(normalize_path("/hello%20world").unwrap(), "/hello world");
+
+    // ag-3-1: firewall operations must execute strictly serially in FIFO arrival order
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+    let log1 = Arc::clone(&log);
+    enqueue_firewall_serialized(move || {
+        log1.lock().unwrap().push("start-1");
+        std::thread::sleep(Duration::from_millis(40));
+        log1.lock().unwrap().push("end-1");
+    });
+    let log2 = Arc::clone(&log);
+    enqueue_firewall_serialized(move || {
+        log2.lock().unwrap().push("start-2");
+        log2.lock().unwrap().push("end-2");
+        let _ = done_tx.send(());
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("firewall worker timed out")
+        .unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["start-1", "end-1", "start-2", "end-2"]
+    );
+}

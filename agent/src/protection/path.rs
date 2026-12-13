@@ -24,7 +24,8 @@ fn path_unescape(raw: &str) -> Result<String, String> {
                 return Err(format!("invalid URL escape {:?}", &raw[i..]));
             }
             let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) else {
-                return Err(format!("invalid URL escape {:?}", &raw[i..i + 3]));
+                let bad = String::from_utf8_lossy(&bytes[i..i + 3]);
+                return Err(format!("invalid URL escape {bad:?}"));
             };
             out.push((hi << 4) | lo);
             i += 3;

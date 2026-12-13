@@ -1,11 +1,64 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
+
 use serde::Serialize;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::cmd::flags;
 use crate::firewall;
 use crate::protocol::v2;
 use crate::server::v2_http;
 use crate::ws::SafeConn;
+
+type FirewallJob = Box<dyn FnOnce() + Send + 'static>;
+
+// Single FIFO worker preserves Go's arrival-order serialization of firewall mutations
+// without blocking the WebSocket read loop.
+fn firewall_worker_tx() -> &'static mpsc::UnboundedSender<FirewallJob> {
+    static TX: OnceLock<mpsc::UnboundedSender<FirewallJob>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<FirewallJob>();
+        std::thread::Builder::new()
+            .name("lite-firewall-worker".to_string())
+            .spawn(move || {
+                while let Some(job) = rx.blocking_recv() {
+                    job();
+                }
+            })
+            .expect("spawn firewall worker thread");
+        tx
+    })
+}
+
+pub fn enqueue_firewall_op<F>(
+    conn: Option<SafeConn>,
+    request_id: String,
+    kind: &'static str,
+    op: F,
+) where
+    F: FnOnce() -> v2::FirewallResultParams + Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    let _ = firewall_worker_tx().send(Box::new(move || {
+        let res = catch_unwind(AssertUnwindSafe(op)).unwrap_or_else(|_| v2::FirewallResultParams {
+            status: v2::FIREWALL_STATUS_ERROR.to_string(),
+            error: "firewall operation panicked".to_string(),
+            ..Default::default()
+        });
+        let result = with_request(res, &request_id, kind);
+        handle.spawn(async move {
+            report_firewall_result(conn, result).await;
+        });
+    }));
+}
+
+pub fn enqueue_firewall_serialized<F>(job: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let _ = firewall_worker_tx().send(Box::new(job));
+}
 
 pub fn firewall_method_kind(method: &str) -> Option<&'static str> {
     match method {
@@ -56,20 +109,12 @@ pub(crate) fn process_firewall_event(
                     return true;
                 }
             };
-            tokio::spawn(async move {
-                let res = tokio::task::spawn_blocking(firewall::snapshot)
-                    .await
-                    .unwrap_or_else(|e| v2::FirewallResultParams {
-                        status: v2::FIREWALL_STATUS_ERROR.to_string(),
-                        error: e.to_string(),
-                        ..Default::default()
-                    });
-                report_firewall_result(
-                    conn,
-                    with_request(res, &p.request_id, v2::FIREWALL_KIND_SNAPSHOT),
-                )
-                .await;
-            });
+            enqueue_firewall_op(
+                conn,
+                p.request_id,
+                v2::FIREWALL_KIND_SNAPSHOT,
+                firewall::snapshot,
+            );
             true
         }
         v2::METHOD_AGENT_FIREWALL_APPLY => {
@@ -80,19 +125,10 @@ pub(crate) fn process_firewall_event(
                     return true;
                 }
             };
-            tokio::spawn(async move {
-                let req_id = p.request_id;
-                let intent = p.intent;
-                let holes = p.listen_holes;
-                let res = tokio::task::spawn_blocking(move || firewall::apply(intent, holes))
-                    .await
-                    .unwrap_or_else(|e| v2::FirewallResultParams {
-                        status: v2::FIREWALL_STATUS_ERROR.to_string(),
-                        error: e.to_string(),
-                        ..Default::default()
-                    });
-                report_firewall_result(conn, with_request(res, &req_id, v2::FIREWALL_KIND_APPLY))
-                    .await;
+            let intent = p.intent;
+            let holes = p.listen_holes;
+            enqueue_firewall_op(conn, p.request_id, v2::FIREWALL_KIND_APPLY, move || {
+                firewall::apply(intent, holes)
             });
             true
         }
@@ -104,18 +140,9 @@ pub(crate) fn process_firewall_event(
                     return true;
                 }
             };
-            tokio::spawn(async move {
-                let req_id = p.request_id;
-                let keys = p.keys;
-                let res = tokio::task::spawn_blocking(move || firewall::adopt(keys))
-                    .await
-                    .unwrap_or_else(|e| v2::FirewallResultParams {
-                        status: v2::FIREWALL_STATUS_ERROR.to_string(),
-                        error: e.to_string(),
-                        ..Default::default()
-                    });
-                report_firewall_result(conn, with_request(res, &req_id, v2::FIREWALL_KIND_ADOPT))
-                    .await;
+            let keys = p.keys;
+            enqueue_firewall_op(conn, p.request_id, v2::FIREWALL_KIND_ADOPT, move || {
+                firewall::adopt(keys)
             });
             true
         }
@@ -127,20 +154,12 @@ pub(crate) fn process_firewall_event(
                     return true;
                 }
             };
-            tokio::spawn(async move {
-                let res = tokio::task::spawn_blocking(firewall::install_nftables)
-                    .await
-                    .unwrap_or_else(|e| v2::FirewallResultParams {
-                        status: v2::FIREWALL_STATUS_ERROR.to_string(),
-                        error: e.to_string(),
-                        ..Default::default()
-                    });
-                report_firewall_result(
-                    conn,
-                    with_request(res, &p.request_id, v2::FIREWALL_KIND_INSTALL),
-                )
-                .await;
-            });
+            enqueue_firewall_op(
+                conn,
+                p.request_id,
+                v2::FIREWALL_KIND_INSTALL,
+                firewall::install_nftables,
+            );
             true
         }
         _ => false,

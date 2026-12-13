@@ -26,7 +26,17 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - name: Run Rust test suite
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: nodemgt-runner/go.mod
+          cache-dependency-path: nodemgt-runner/go.sum
+      - name: Vet and prebuild Go nodemgt-runner for bridge tests
+        shell: bash
+        run: |
+          (cd nodemgt-runner && go vet ./...)
+          mkdir -p target/debug
+          (cd nodemgt-runner && CGO_ENABLED=0 go build -tags with_quic,with_utls -o ../target/debug/nodemgt-runner .)
+      - name: Run Rust test suite (including real Go runner bridge)
         run: cargo test --locked -- --test-threads=1
       - name: Cross-check Linux musl target
         run: cargo check --locked --target x86_64-unknown-linux-musl --tests

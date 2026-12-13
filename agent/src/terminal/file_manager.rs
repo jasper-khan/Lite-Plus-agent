@@ -626,7 +626,7 @@ impl FileManager {
             self.respond(request, None, Some("file already exists"));
             return;
         }
-        let (mut tmp, tmp_path) = match create_temp_file_in(dir, ".lite-write-", false) {
+        let (mut tmp, tmp_path) = match create_temp_file_in(dir, ".lite-write-", true) {
             Ok(pair) => pair,
             Err(err) => {
                 self.respond(request, None, Some(&err.to_string()));

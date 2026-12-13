@@ -1645,3 +1645,39 @@ async fn b4_p2_3_mcp_revoked_lease_mid_flight_reports_124_and_never_spawns_when_
     set_upload_task_result_hook_for_test(None);
     flags::set_global(orig_cfg);
 }
+
+#[test]
+fn test_external_audit_agent_fixes_mcp_zero_deadline_and_write_mode_0600() {
+    use lite_plus_agent::server::mcp::parse_mcp_deadline;
+
+    // ag-3-2: Go zero time.Time ("0001-01-01T00:00:00Z") must be ignored like unset
+    assert!(parse_mcp_deadline(&["0001-01-01T00:00:00Z"]).is_none());
+    assert!(parse_mcp_deadline(&["0001-01-01T00:00:00.000000000Z", ""]).is_none());
+    let future = "2099-01-01T00:00:00Z";
+    let parsed = parse_mcp_deadline(&["0001-01-01T00:00:00Z", future]).unwrap();
+    assert_eq!(parsed.to_rfc3339(), "2099-01-01T00:00:00+00:00");
+
+    // ag-6-2: file.write temp file must be created with 0600 on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let writer = RecordingWriter::new(false);
+        let mgr = FileManager::new_direct(writer.clone());
+        let target = dir.path().join("secret-write.txt");
+        mgr.write(
+            &FileRequest {
+                r#type: "file.write".into(),
+                id: "w-0600".into(),
+                path: target.to_string_lossy().into_owned(),
+                data: "top-secret".into(),
+                overwrite: true,
+                ..Default::default()
+            },
+            &CancelToken::new(),
+        );
+        assert_eq!(writer.last()["ok"], json!(true));
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "file.write must produce 0600, got {mode:o}");
+    }
+}

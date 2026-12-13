@@ -821,7 +821,7 @@ async fn test_ping_http_tcp_and_ws_reporting() {
     assert!(http_ping(&format!("http://{http_addr}/deny"), Duration::from_secs(2))
         .await
         .is_err());
-    let _ = http_srv.await;
+    http_srv.await.unwrap();
 
     // new_ping_task reports JSON-RPC `agent.pingResult` over WebSocket.
     let ws_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();

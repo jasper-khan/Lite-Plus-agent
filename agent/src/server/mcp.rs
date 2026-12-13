@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use serde_json::Value;
 
 use crate::cmd::flags;
@@ -62,6 +62,17 @@ pub fn parse_mcp_deadline(values: &[&str]) -> Option<DateTime<Utc>> {
             continue;
         };
         let utc = parsed.with_timezone(&Utc);
+        // Match Go time.Time.IsZero() ("0001-01-01T00:00:00Z") so unset server deadlines never expire immediately.
+        if utc.year() <= 1
+            && utc.month() == 1
+            && utc.day() == 1
+            && utc.hour() == 0
+            && utc.minute() == 0
+            && utc.second() == 0
+            && utc.nanosecond() == 0
+        {
+            continue;
+        }
         match earliest {
             None => earliest = Some(utc),
             Some(prev) if utc < prev => earliest = Some(utc),
