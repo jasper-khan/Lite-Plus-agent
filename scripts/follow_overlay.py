@@ -88,7 +88,7 @@ def rewrite_versions(root: pathlib.Path, new: str, tag: str) -> None:
     text, n = re.subn(r'CurrentVersion string = "[^"]*"', f'CurrentVersion string = "{new}"', text, count=1)
     if n != 1:
         raise SystemExit("did not replace CurrentVersion assignment in update/update.go")
-    text, n = re.subn(r'Repo string = "[^"]*"', 'Repo string = "nuomiiiii/Lite-Plus-agent"', text, count=1)
+    text, n = re.subn(r'Repo string = "[^"]*"', 'Repo string = "jasper-khan/Lite-Plus-agent"', text, count=1)
     if n != 1:
         raise SystemExit("did not find Repo assignment in update/update.go")
     go.write_text(text, encoding="utf-8")

@@ -295,31 +295,9 @@ func LooksLikeExistingInstall() bool {
 	return looksLikeExistingInstall(runtime.GOOS, exe, currentHome(), currentProgramFiles(), statPath)
 }
 
-// LooksLikePriorHostInstall reports a previous host agent that should keep
-// remote control on. Empty Plus install directories and Docker images are
-// not treated as upgrades unless sidecar data from an older agent is present.
-func LooksLikePriorHostInstall() bool {
-	exe, err := os.Executable()
-	if err != nil {
-		return false
-	}
-	return looksLikePriorHostInstall(runtime.GOOS, exe, currentHome(), currentProgramFiles(), statPath)
-}
-
 func statPath(path string) error {
 	_, err := os.Stat(path)
 	return err
-}
-
-func looksLikePriorHostInstall(goos, executable, home, programFiles string, stat func(string) error) bool {
-	if isContainer(stat) {
-		return false
-	}
-	execDir := filepath.Clean(filepath.Dir(executable))
-	if looksLikeLayoutDir(execDir, goos, home, programFiles, true) {
-		return true
-	}
-	return looksLikeUpgradeSidecar(execDir, stat)
 }
 
 func looksLikeExistingInstall(goos, executable, home, programFiles string, stat func(string) error) bool {
@@ -327,17 +305,14 @@ func looksLikeExistingInstall(goos, executable, home, programFiles string, stat 
 		return true
 	}
 	execDir := filepath.Clean(filepath.Dir(executable))
-	if looksLikeLayoutDir(execDir, goos, home, programFiles, false) {
+	if looksLikeLayoutDir(execDir, goos, home, programFiles) {
 		return true
 	}
 	return looksLikeUpgradeSidecar(execDir, stat)
 }
 
-func looksLikeLayoutDir(execDir, goos, home, programFiles string, priorOnly bool) bool {
-	layouts := sourceLayouts(goos, home, programFiles)
-	if !priorOnly {
-		layouts = append(append([]layout{}, layouts...), plusLayouts(goos, home, programFiles)...)
-	}
+func looksLikeLayoutDir(execDir, goos, home, programFiles string) bool {
+	layouts := append(append([]layout{}, sourceLayouts(goos, home, programFiles)...), plusLayouts(goos, home, programFiles)...)
 	for _, item := range layouts {
 		if sameDir(execDir, item.Dir, goos) {
 			return true

@@ -81,7 +81,7 @@ class FollowOverlayTest(unittest.TestCase):
             root = pathlib.Path(raw)
             (root / "update").mkdir()
             (root / "update" / "update.go").write_text(
-                'var (\n\tCurrentVersion string = "0.0.0.6"\n\tRepo string = "nuomiiiii/Lite-Plus-agent"\n)\n',
+                'var (\n\tCurrentVersion string = "0.0.0.6"\n\tRepo string = "jasper-khan/Lite-Plus-agent"\n)\n',
                 encoding="utf-8",
             )
             (root / "update" / "update_test.go").write_text(
@@ -98,7 +98,7 @@ class FollowOverlayTest(unittest.TestCase):
             follow_overlay.rewrite_versions(root, "0.0.0.7", "2.3.10.1")
             go = (root / "update" / "update.go").read_text(encoding="utf-8")
             self.assertIn('CurrentVersion string = "0.0.0.7"', go)
-            self.assertIn('Repo string = "nuomiiiii/Lite-Plus-agent"', go)
+            self.assertIn('Repo string = "jasper-khan/Lite-Plus-agent"', go)
             test = (root / "update" / "update_test.go").read_text(encoding="utf-8")
             self.assertIn('CurrentVersion != "0.0.0.7"', test)
             self.assertIn('{"0.0.0.6", "0.0.0.7", true}', test)

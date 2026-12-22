@@ -28,9 +28,6 @@ func TestLooksLikeExistingInstallDetectsManagedLayouts(t *testing.T) {
 	if !looksLikeExistingInstall("linux", filepath.Join(dir, "Lite-Plus-agent"), "", "", statPath) {
 		t.Fatal("sidecar node.json should look like an existing install")
 	}
-	if !looksLikePriorHostInstall("linux", filepath.Join(dir, "Lite-Plus-agent"), "", "", statPath) {
-		t.Fatal("sidecar node.json should count as a host upgrade")
-	}
 	if !looksLikeExistingInstall("linux", "/tmp/x/Lite-Plus-agent", "", "", func(path string) error {
 		if path == "/.komari-agent-container" {
 			return nil
@@ -38,31 +35,6 @@ func TestLooksLikeExistingInstallDetectsManagedLayouts(t *testing.T) {
 		return os.ErrNotExist
 	}) {
 		t.Fatal("container marker should look like an existing install")
-	}
-	if looksLikePriorHostInstall("linux", "/opt/lite-plus-agent/Lite-Plus-agent", "", "", func(path string) error {
-		if path == "/.lite-plus-agent-container" || path == "/.lite-agent-container" || path == "/.komari-agent-container" {
-			return nil
-		}
-		return os.ErrNotExist
-	}) {
-		t.Fatal("container marker must not count as a host upgrade")
-	}
-	if looksLikePriorHostInstall("linux", "/opt/lite-plus-agent/Lite-Plus-agent", "", "", func(string) error { return os.ErrNotExist }) {
-		t.Fatal("empty plus linux layout must not count as a host upgrade")
-	}
-	if !looksLikePriorHostInstall("linux", "/opt/komari/agent", "", "", func(string) error { return os.ErrNotExist }) {
-		t.Fatal("legacy linux layout should count as a host upgrade")
-	}
-	if !looksLikePriorHostInstall("linux", "/opt/lite-agent/Lite-agent", "", "", func(string) error { return os.ErrNotExist }) {
-		t.Fatal("lite linux layout should count as a host upgrade")
-	}
-	if !looksLikePriorHostInstall("linux", "/opt/lite-plus-agent/Lite-Plus-agent", "", "", func(path string) error {
-		if filepath.Base(path) == "auto-discovery.json" {
-			return nil
-		}
-		return os.ErrNotExist
-	}) {
-		t.Fatal("plus layout with auto-discovery.json should count as a host upgrade")
 	}
 }
 

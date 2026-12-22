@@ -21,7 +21,7 @@ import (
 var (
 	CurrentVersion string = "0.2.2.3"
 	// Repo is the Plus agent GitHub release channel. Do not point at Lite-agent.
-	Repo string = "nuomiiiii/Lite-Plus-agent"
+	Repo string = "jasper-khan/Lite-Plus-agent"
 )
 
 const (
@@ -534,7 +534,7 @@ func updateChannelConfigured() bool {
 		return false
 	}
 	switch strings.ToLower(repo) {
-	case "nuomiiiii/lite-agent", "nuomiiiii/komari-agent":
+	case "nuomiiiii/lite-agent", "nuomiiiii/komari-agent", "nuomiiiii/lite-plus-agent":
 		return false
 	default:
 		return true

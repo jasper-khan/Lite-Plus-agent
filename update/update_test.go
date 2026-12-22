@@ -15,8 +15,8 @@ func TestDefaultUpdateRepo(t *testing.T) {
 	if CurrentVersion != "0.2.2.3" {
 		t.Fatalf("CurrentVersion = %q, want 0.2.2.3", CurrentVersion)
 	}
-	if Repo != "nuomiiiii/Lite-Plus-agent" {
-		t.Fatalf("Repo = %q, want nuomiiiii/Lite-Plus-agent", Repo)
+	if Repo != "jasper-khan/Lite-Plus-agent" {
+		t.Fatalf("Repo = %q, want jasper-khan/Lite-Plus-agent", Repo)
 	}
 }
 
@@ -30,6 +30,10 @@ func TestUpdateChannelRejectsLiteRepos(t *testing.T) {
 	Repo = "nuomiiiii/Lite-agent"
 	if updateChannelConfigured() {
 		t.Fatal("Lite-agent must not count as a Plus channel")
+	}
+	Repo = "nuomiiiii/Lite-Plus-agent"
+	if updateChannelConfigured() {
+		t.Fatal("upstream Lite-Plus-agent must not count as a fork channel")
 	}
 	Repo = "acme/lite-plus-agent"
 	if !updateChannelConfigured() {

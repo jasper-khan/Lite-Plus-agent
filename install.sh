@@ -70,7 +70,7 @@ github_proxy=""
 install_version="" # New parameter for specifying version
 lite_service_name="lite-agent"
 legacy_service_name="komari-agent"
-github_repo="nuomiiiii/Lite-Plus-agent"
+github_repo="jasper-khan/Lite-Plus-agent"
 custom_layout=false
 
  
@@ -628,7 +628,7 @@ for candidate in \
         log_step "Downloading $name directly..."
     fi
     log_info "URL: ${CYAN}$download_url${NC}"
-    if curl --fail --show-error -L -A "Lite-Plus-agent-install (+https://github.com/nuomiiiii/Lite-Plus-agent)" -o "$download_path_tmp" "$download_url"; then
+    if curl --fail --show-error -L -A "Lite-Plus-agent-install (+https://github.com/jasper-khan/Lite-Plus-agent)" -o "$download_path_tmp" "$download_url"; then
         download_ok=true
         break
     fi

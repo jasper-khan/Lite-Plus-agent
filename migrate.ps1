@@ -10,7 +10,7 @@ function Log-Step { param([string]$Message) Write-Host "$Message" -ForegroundCol
 function Log-Config { param([string]$Message) Write-Host "- $Message" -ForegroundColor White }
 
 $LegacyServiceName = "komari-agent"
-$GitHubRepo = "nuomiiiii/Lite-Plus-agent"
+$GitHubRepo = "jasper-khan/Lite-Plus-agent"
 $GitHubProxy = ""
 $InstallVersion = ""
 $EndpointOverride = ""

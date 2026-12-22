@@ -19,7 +19,7 @@ log_step() { echo -e "${NC} $1"; }
 log_config() { echo -e "${CYAN}[CONFIG]${NC} $1"; }
 
 legacy_service_name="komari-agent"
-github_repo="nuomiiiii/Lite-Plus-agent"
+github_repo="jasper-khan/Lite-Plus-agent"
 github_proxy=""
 install_version=""
 endpoint_override=""
