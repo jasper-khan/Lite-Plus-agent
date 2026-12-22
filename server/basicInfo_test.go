@@ -46,8 +46,8 @@ func TestBasicInfoIncludesRemoteProtocol(t *testing.T) {
 	if data["remote_protocol"] != 2 {
 		t.Fatalf("remote_protocol = %#v, want 2", data["remote_protocol"])
 	}
-	if data["remote_control_enabled"] != false {
-		t.Fatalf("remote_control_enabled = %#v, want false", data["remote_control_enabled"])
+	if _, ok := data["remote_control_enabled"]; ok {
+		t.Fatal("basic info must not report remote_control_enabled")
 	}
 	if _, ok := data["mcp_full"]; ok {
 		t.Fatal("basic info must not include mcp_full")

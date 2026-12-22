@@ -411,7 +411,7 @@ Log-Step "Copying sidecar files from the detected komari-agent directories..."
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 foreach ($dir in @($SourceDirs)) {
     if ($dir -eq $InstallDir) { continue }
-    foreach ($name in @("auto-discovery.json", "net_static.json", "net_static.json.bak", "nssm.exe", "node.json", "remote-control.state", "config.json")) {
+    foreach ($name in @("auto-discovery.json", "net_static.json", "net_static.json.bak", "nssm.exe", "node.json", "config.json")) {
         $src = Join-Path $dir $name
         $dst = Join-Path $InstallDir $name
         if ((Test-Path $src) -and -not (Test-Path $dst)) {

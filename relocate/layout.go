@@ -28,7 +28,6 @@ var sidecarNames = []string{
 	"net_static.json.bak",
 	"nssm.exe",
 	"node.json",
-	"remote-control.state",
 }
 
 type layout struct {
@@ -349,7 +348,7 @@ func looksLikeLayoutDir(execDir, goos, home, programFiles string, priorOnly bool
 
 func looksLikeUpgradeSidecar(execDir string, stat func(string) error) bool {
 	for _, name := range sidecarNames {
-		if name == "nssm.exe" || name == "remote-control.state" {
+		if name == "nssm.exe" {
 			continue
 		}
 		if err := stat(filepath.Join(execDir, name)); err == nil {

@@ -47,7 +47,7 @@ func TestV2PullAlwaysAdvertisesFirewallAndProtection(t *testing.T) {
 			t.Fatalf("pull capabilities must not advertise %q: %v", forbidden, caps)
 		}
 	}
-	if _, ok := versions[v2.CapabilityMCPFull]; ok {
+	if _, ok := versions["mcp_full"]; ok {
 		t.Fatal("pull capability versions must not advertise mcp_full")
 	}
 	if !has(v2.CapabilityFirewall) || versions[v2.CapabilityFirewall] != v2.FirewallVersion {

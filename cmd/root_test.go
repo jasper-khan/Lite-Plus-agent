@@ -163,32 +163,34 @@ func TestLoadEffectiveConfigPrecedence(t *testing.T) {
 }
 
 func TestLegacyRemoteControlFlagsIgnored(t *testing.T) {
-	prevEnable := flags.RemoteControlEnabled
-	prevDisable := flags.DisableWebSsh
 	pf := RootCmd.PersistentFlags()
-	prevEnableChanged := pf.Lookup("enable-remote-control").Changed
-	prevDisableChanged := pf.Lookup("disable-web-ssh").Changed
-	t.Cleanup(func() {
-		flags.RemoteControlEnabled = prevEnable
-		flags.DisableWebSsh = prevDisable
-		pf.Lookup("enable-remote-control").Changed = prevEnableChanged
-		pf.Lookup("disable-web-ssh").Changed = prevDisableChanged
-	})
-
+	if !pf.ParseErrorsWhitelist.UnknownFlags {
+		t.Fatal("UnknownFlags must stay enabled so legacy remote flags are ignored")
+	}
 	for _, name := range []string{"enable-remote-control", "disable-web-ssh"} {
-		f := pf.Lookup(name)
-		if f == nil || !f.Hidden || f.Deprecated == "" {
-			t.Fatalf("flag --%s must remain registered, hidden, and deprecated", name)
+		if pf.Lookup(name) != nil {
+			t.Fatalf("flag --%s should no longer be registered", name)
 		}
 	}
+	prevEndpoint, prevToken := flags.Endpoint, flags.Token
+	endpointFlag, tokenFlag := pf.Lookup("endpoint"), pf.Lookup("token")
+	prevEndpointChanged, prevTokenChanged := endpointFlag.Changed, tokenFlag.Changed
+	t.Cleanup(func() {
+		flags.Endpoint, flags.Token = prevEndpoint, prevToken
+		endpointFlag.Changed, tokenFlag.Changed = prevEndpointChanged, prevTokenChanged
+	})
 	for _, args := range [][]string{
 		{"--enable-remote-control=true"},
 		{"--enable-remote-control=false"},
+		{"--enable-remote-control", "-e", "https://example.com", "-t", "tok"},
 		{"--disable-web-ssh"},
 	} {
 		if err := pf.Parse(args); err != nil {
 			t.Fatalf("Parse(%v) error = %v", args, err)
 		}
+	}
+	if flags.Endpoint != "https://example.com" || flags.Token != "tok" {
+		t.Fatalf("unexpected endpoint/token after legacy flag: %q %q", flags.Endpoint, flags.Token)
 	}
 }
 

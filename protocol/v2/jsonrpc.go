@@ -13,19 +13,10 @@ const (
 	MethodAgentBasicInfo        = "agent.basicInfo"
 	MethodAgentPingResult       = "agent.pingResult"
 	MethodAgentRouteResult      = "agent.routeResult"
-	MethodAgentTaskResult       = "agent.taskResult"
-	MethodAgentExec             = "agent.exec"
-	MethodAgentMCPExec          = "agent.mcp.exec"
-	MethodAgentMCPCancel        = "agent.mcp.cancel"
-	MethodAgentMCPRenew         = "agent.mcp.renew"
-	MethodAgentMCPRevoke        = "agent.mcp.revoke"
-	MethodAgentMCPFile          = "agent.mcp.file"
-	MethodAgentMCPTransfer      = "agent.mcp.transfer"
 	MethodAgentPing             = "agent.ping"
 	MethodAgentRoute            = "agent.route"
 	MethodAgentMessage          = "agent.message"
 	MethodAgentEvent            = "agent.event"
-	MethodAgentRemote           = "agent.remote.request"
 	MethodAgentConfig           = "agent.config"
 	MethodAgentConfigResult     = "agent.configResult"
 	MethodAgentPull             = "agent.pull"
@@ -40,14 +31,8 @@ const (
 	MethodAgentFirewallInstall  = "agent.firewall.install"
 	MethodAgentFirewallResult   = "agent.firewall.result"
 
-	CapabilityMCPFull      = "mcp_full"
-	MCPFileTransferVersion = 2
-	MCPFullVersion         = MCPFileTransferVersion
-	CapabilityFirewall     = "firewall"
-	FirewallVersion        = 1
-
-	TaskResultStatusFinished    = "finished"
-	TaskResultStatusInterrupted = "interrupted"
+	CapabilityFirewall = "firewall"
+	FirewallVersion    = 1
 )
 
 type Request struct {
@@ -125,66 +110,6 @@ type RouteParams struct {
 	MaxHops   int    `json:"max_hops"`
 }
 
-type RemoteRequestParams struct {
-	RequestID string `json:"request_id"`
-	Ticket    string `json:"ticket"`
-}
-
-type MCPExecParams struct {
-	TaskID                 string `json:"task_id"`
-	LeaseID                string `json:"lease_id"`
-	OperationID            string `json:"operation_id"`
-	AgentUUID              string `json:"agent_uuid"`
-	Mode                   string `json:"mode,omitempty"`
-	Command                string `json:"command"`
-	Cwd                    string `json:"cwd,omitempty"`
-	ExpiresAt              string `json:"expires_at,omitempty"`
-	OperationDeadline      string `json:"operation_deadline,omitempty"`
-	ExecutionLeaseDeadline string `json:"execution_lease_deadline,omitempty"`
-	RequestDigest          string `json:"request_digest,omitempty"`
-}
-
-type MCPCancelParams struct {
-	OperationID string `json:"operation_id"`
-	LeaseID     string `json:"lease_id"`
-}
-
-type MCPRenewParams struct {
-	LeaseID                string `json:"lease_id"`
-	ExecutionLeaseDeadline string `json:"execution_lease_deadline,omitempty"`
-}
-
-type MCPRevokeParams struct {
-	LeaseID string `json:"lease_id"`
-}
-
-type MCPFileParams struct {
-	TaskID                 string          `json:"task_id"`
-	LeaseID                string          `json:"lease_id"`
-	OperationID            string          `json:"operation_id"`
-	Request                json.RawMessage `json:"request"`
-	ExpiresAt              string          `json:"expires_at,omitempty"`
-	OperationDeadline      string          `json:"operation_deadline,omitempty"`
-	ExecutionLeaseDeadline string          `json:"execution_lease_deadline,omitempty"`
-}
-
-type MCPTransferParams struct {
-	TaskID                 string `json:"task_id"`
-	TransferID             string `json:"transfer_id"`
-	LeaseID                string `json:"lease_id"`
-	OperationID            string `json:"operation_id"`
-	Direction              string `json:"direction"`
-	Path                   string `json:"path"`
-	Size                   int64  `json:"size,omitempty"`
-	Overwrite              bool   `json:"overwrite,omitempty"`
-	ExpectedSHA256         string `json:"expected_sha256,omitempty"`
-	ChunkBytes             int64  `json:"chunk_bytes"`
-	AgentTicket            string `json:"agent_ticket"`
-	ExpiresAt              string `json:"expires_at,omitempty"`
-	OperationDeadline      string `json:"operation_deadline,omitempty"`
-	ExecutionLeaseDeadline string `json:"execution_lease_deadline,omitempty"`
-}
-
 func NewNotification(method string, params interface{}) []byte {
 	payload, _ := json.Marshal(Request{JSONRPC: Version, Method: method, Params: params})
 	return payload
@@ -238,23 +163,6 @@ func BuildPingResultPayload(taskID uint, pingType string, value float64, finishe
 			"value_ms":    precise,
 			"finished_at": finishedAt.Format(time.RFC3339Nano),
 		},
-	}
-}
-
-func BuildTaskResultPayload(taskID, result string, exitCode int, finishedAt time.Time, status string) interface{} {
-	params := map[string]interface{}{
-		"task_id":     taskID,
-		"result":      result,
-		"exit_code":   exitCode,
-		"finished_at": finishedAt.UTC().Format(time.RFC3339Nano),
-	}
-	if status != "" {
-		params["status"] = status
-	}
-	return Request{
-		JSONRPC: Version,
-		Method:  MethodAgentTaskResult,
-		Params:  params,
 	}
 }
 
