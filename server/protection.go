@@ -4,7 +4,6 @@ import (
 	"log"
 	"sync"
 
-	pkg_flags "github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/firewall"
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 	"github.com/nuomiiiii/lite-agent/ws"
@@ -56,18 +55,8 @@ func protectionMethodKind(method string) (string, bool) {
 }
 
 func processProtectionEvent(conn *ws.SafeConn, method string, params interface{}) bool {
-	kind, ok := protectionMethodKind(method)
-	if !ok {
+	if _, ok := protectionMethodKind(method); !ok {
 		return false
-	}
-	if !pkg_flags.RemoteControlEnabled() {
-		reportProtectionResult(conn, v2.ProtectionResultParams{
-			RequestID: protectionParamsRequestID(params),
-			Kind:      kind,
-			Status:    v2.ProtectionStatusError,
-			Error:     "remote control is disabled.",
-		})
-		return true
 	}
 	switch method {
 	case v2.MethodAgentProtectionPrecheck:

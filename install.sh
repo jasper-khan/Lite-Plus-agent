@@ -155,48 +155,6 @@ args_have_flag() {
     return 1
 }
 
-flag_bool_value() {
-    local args="$1"
-    local name="$2"
-    local token
-    # shellcheck disable=SC2086
-    for token in $args; do
-        case "$token" in
-            --"$name")
-                echo "true"
-                return
-                ;;
-            --"$name"=*)
-                echo "${token#--$name=}"
-                return
-                ;;
-        esac
-    done
-    echo "true"
-}
-
-strip_remote_control_flags() {
-    local args="$1"
-    local token out=""
-    # shellcheck disable=SC2086
-    for token in $args; do
-        case "$token" in
-            --enable-remote-control|--enable-remote-control=*|--disable-web-ssh|--disable-web-ssh=*)
-                continue
-                ;;
-        esac
-        out="$out $token"
-    done
-    echo "${out# }"
-}
-
-bool_flag_is_true() {
-    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-        false|0|no|off) return 1 ;;
-        *) return 0 ;;
-    esac
-}
-
 managed_service_unit_exists() {
     local name="$1"
     [ -f "/etc/systemd/system/${name}.service" ] && return 0
@@ -317,53 +275,6 @@ read_existing_managed_service_args() {
     fi
     return 1
 }
-
-apply_remote_control_install_args() {
-    local existing=""
-    local managed=false
-    if args_have_flag "$agent_args" "enable-remote-control"; then
-        return
-    fi
-    if args_have_flag "$agent_args" "disable-web-ssh"; then
-        if bool_flag_is_true "$(flag_bool_value "$agent_args" "disable-web-ssh")"; then
-            agent_args="$(strip_remote_control_flags "$agent_args") --enable-remote-control=false"
-        else
-            agent_args="$(strip_remote_control_flags "$agent_args") --enable-remote-control=true"
-        fi
-        agent_args="${agent_args# }"
-        return
-    fi
-    if existing=$(read_existing_managed_service_args); then
-        managed=true
-    fi
-    if [ "$managed" != true ]; then
-        agent_args="${agent_args} --enable-remote-control=false"
-        agent_args="${agent_args# }"
-        return
-    fi
-    if args_have_flag "$existing" "enable-remote-control"; then
-        if bool_flag_is_true "$(flag_bool_value "$existing" "enable-remote-control")"; then
-            agent_args="${agent_args} --enable-remote-control=true"
-        else
-            agent_args="${agent_args} --enable-remote-control=false"
-        fi
-        agent_args="${agent_args# }"
-        return
-    fi
-    if args_have_flag "$existing" "disable-web-ssh"; then
-        if bool_flag_is_true "$(flag_bool_value "$existing" "disable-web-ssh")"; then
-            agent_args="${agent_args} --enable-remote-control=false"
-        else
-            agent_args="${agent_args} --enable-remote-control=true"
-        fi
-        agent_args="${agent_args# }"
-        return
-    fi
-    agent_args="${agent_args} --enable-remote-control=true"
-    agent_args="${agent_args# }"
-}
-
-apply_remote_control_install_args
 
 
 agent_path="${target_dir}/Lite-Plus-agent"

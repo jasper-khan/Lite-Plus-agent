@@ -2,7 +2,6 @@ package update
 
 import (
 	"bytes"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,9 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nuomiiiii/lite-agent/cmd/flags"
-	"github.com/nuomiiiii/lite-agent/remotecontrol"
 )
 
 func TestDefaultUpdateRepo(t *testing.T) {
@@ -550,60 +546,6 @@ func testRelease(tag string, prerelease, draft bool, publishedAt time.Time, asse
 		HTMLURL:     "https://example.com/" + tag,
 		PublishedAt: publishedAt,
 		Assets:      assets,
-	}
-}
-
-func TestReplaceAgentBinaryPersistsRemoteControlBeforeUpdate(t *testing.T) {
-	dir := t.TempDir()
-	exe := filepath.Join(dir, "Lite-Plus-agent")
-	if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	previousPersist := persistRemoteControlState
-	previousUpdate := updateBinaryTo
-	previousEnabled := flags_pkg.GlobalConfig.RemoteControlEnabled
-	t.Cleanup(func() {
-		persistRemoteControlState = previousPersist
-		updateBinaryTo = previousUpdate
-		flags_pkg.GlobalConfig.RemoteControlEnabled = previousEnabled
-	})
-	flags_pkg.GlobalConfig.RemoteControlEnabled = true
-	updated := false
-	persistRemoteControlState = persistRemoteControlBeforeReplace
-	updateBinaryTo = func(*releaseAssetDownload, string) error {
-		enabled, ok, err := remotecontrol.Read(remotecontrol.PathForExecutable(exe))
-		if err != nil || !ok || !enabled {
-			t.Errorf("state before replace enabled=%t ok=%t err=%v", enabled, ok, err)
-		}
-		updated = true
-		return nil
-	}
-	if err := replaceAgentBinary(&releaseAssetDownload{}, exe); err != nil {
-		t.Fatal(err)
-	}
-	if !updated {
-		t.Fatal("binary replace was skipped")
-	}
-}
-
-func TestReplaceAgentBinarySkipsUpdateWhenPersistFails(t *testing.T) {
-	previousPersist := persistRemoteControlState
-	previousUpdate := updateBinaryTo
-	t.Cleanup(func() {
-		persistRemoteControlState = previousPersist
-		updateBinaryTo = previousUpdate
-	})
-	persistRemoteControlState = func(string) error { return errors.New("persist failed") }
-	updated := false
-	updateBinaryTo = func(*releaseAssetDownload, string) error {
-		updated = true
-		return nil
-	}
-	if err := replaceAgentBinary(&releaseAssetDownload{}, "Lite-Plus-agent"); err == nil {
-		t.Fatal("expected persist failure")
-	}
-	if updated {
-		t.Fatal("binary must not be replaced when remote-control state cannot be persisted")
 	}
 }
 

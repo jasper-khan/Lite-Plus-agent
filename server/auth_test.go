@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gorilla/websocket"
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
@@ -62,33 +61,6 @@ func TestAgentAuthorizationUsesHeader(t *testing.T) {
 	if request.URL.RawQuery != "" {
 		t.Fatalf("agent credential leaked into query: %q", request.URL.RawQuery)
 	}
-}
-
-func TestRemoteHeadersAreLiteOnly(t *testing.T) {
-	configureAccessTest(t, "", "access-id", "access-secret")
-
-	remoteHeaders := remoteAuthorizationHeader("agent-token", "remote-session", "remote-ticket")
-	if remoteHeaders.Get("X-Lite-Remote-Session") != "remote-session" ||
-		remoteHeaders.Get("X-Lite-Remote-Ticket") != "remote-ticket" ||
-		!headersContainAccessCredentials(remoteHeaders) {
-		t.Fatalf("remote headers are incomplete: %#v", remoteHeaders)
-	}
-	for _, forbidden := range []string{
-		"X-Komari-Remote-Session",
-		"X-Komari-Remote-Ticket",
-		"X-Komari-Terminal-Session",
-		"X-Lite-Terminal-Session",
-	} {
-		if got := remoteHeaders.Get(forbidden); got != "" {
-			t.Fatalf("forbidden header %s = %q", forbidden, got)
-		}
-	}
-}
-
-func headersContainAccessCredentials(headers http.Header) bool {
-	return headers.Get("Authorization") == "Bearer agent-token" &&
-		headers.Get("CF-Access-Client-Id") == "access-id" &&
-		headers.Get("CF-Access-Client-Secret") == "access-secret"
 }
 
 func TestCloudflareAccessProtectedWebSocket(t *testing.T) {
@@ -150,15 +122,11 @@ func TestCloudflareAccessProtectedAgentHTTPFlows(t *testing.T) {
 	if err := tryUploadData(map[string]interface{}{"name": "test"}); err != nil {
 		t.Fatalf("v2 basic info failed: %v", err)
 	}
-	uploadTaskResult("task-id", "ok", 0, time.Now(), v2.TaskResultStatusFinished)
-	if err := postV2RPC(v2.Request{JSONRPC: v2.Version, ID: "task", Method: v2.MethodAgentTaskResult}); err != nil {
-		t.Fatalf("v2 task result failed: %v", err)
-	}
 	if _, err := postV2Request(v2.NewRequest("access-test", v2.MethodAgentPull, nil)); err != nil {
 		t.Fatalf("v2 POST fallback failed: %v", err)
 	}
 
-	if seen["/api/clients/v2/rpc"] != 4 {
+	if seen["/api/clients/v2/rpc"] != 2 {
 		t.Fatalf("v2 POST requests = %d", seen["/api/clients/v2/rpc"])
 	}
 }

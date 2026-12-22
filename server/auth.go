@@ -15,10 +15,3 @@ func agentAuthorizationHeader(token string) http.Header {
 func authorizeAgentRequest(request *http.Request, token string) {
 	requestheaders.ApplyAgentAuthentication(request.Header, token, flags.CFAccessClientID, flags.CFAccessClientSecret)
 }
-
-func remoteAuthorizationHeader(token, sessionID, ticket string) http.Header {
-	headers := agentAuthorizationHeader(token)
-	headers.Set("X-Lite-Remote-Session", sessionID)
-	headers.Set("X-Lite-Remote-Ticket", ticket)
-	return headers
-}

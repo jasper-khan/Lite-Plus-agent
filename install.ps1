@@ -345,52 +345,6 @@ function Preserve-ExistingConfigArg {
     return @($Incoming)
 }
 
-function ConvertTo-BoolFlag {
-    param([string]$Value)
-    if ([string]::IsNullOrWhiteSpace($Value)) { return $true }
-    switch ($Value.Trim().ToLowerInvariant()) {
-        "false" { return $false }
-        "0" { return $false }
-        "no" { return $false }
-        "off" { return $false }
-        default { return $true }
-    }
-}
-
-function Add-RemoteControlArg {
-    param([string[]]$ArgList, [bool]$Enabled)
-    $trimmed = @($ArgList | Where-Object {
-            $_ -notmatch '^--enable-remote-control(=|$)' -and $_ -notmatch '^--disable-web-ssh(=|$)'
-        })
-    if ($Enabled) {
-        return @($trimmed + "--enable-remote-control=true")
-    }
-    return @($trimmed + "--enable-remote-control=false")
-}
-
-function Resolve-RemoteControlInstallArgs {
-    param([string[]]$Incoming, [bool]$ManagedExists, [string[]]$ExistingArgs)
-    if (Test-HasNamedFlag $Incoming "enable-remote-control") {
-        return @($Incoming)
-    }
-    if (Test-HasNamedFlag $Incoming "disable-web-ssh") {
-        $disabled = ConvertTo-BoolFlag (Get-NamedFlagValue $Incoming "disable-web-ssh")
-        return @(Add-RemoteControlArg $Incoming (-not $disabled))
-    }
-    if (-not $ManagedExists) {
-        return @(Add-RemoteControlArg $Incoming $false)
-    }
-    if (Test-HasNamedFlag $ExistingArgs "enable-remote-control") {
-        $enabled = ConvertTo-BoolFlag (Get-NamedFlagValue $ExistingArgs "enable-remote-control")
-        return @(Add-RemoteControlArg $Incoming $enabled)
-    }
-    if (Test-HasNamedFlag $ExistingArgs "disable-web-ssh") {
-        $disabled = ConvertTo-BoolFlag (Get-NamedFlagValue $ExistingArgs "disable-web-ssh")
-        return @(Add-RemoteControlArg $Incoming (-not $disabled))
-    }
-    return @(Add-RemoteControlArg $Incoming $true)
-}
-
 $managedExists = $false
 $existingArgs = @()
 if (Test-AgentServiceExists $ServiceName) {
@@ -405,7 +359,6 @@ elseif (-not $CustomLayout -and (Test-AgentServiceExists $LegacyServiceName)) {
     $managedExists = $true
     $existingArgs = ConvertFrom-ArgString ((nssm get $LegacyServiceName AppParameters 2>&1 | Out-String))
 }
-$AgentArgs = @(Resolve-RemoteControlInstallArgs -Incoming $AgentArgs -ManagedExists $managedExists -ExistingArgs $existingArgs)
 
 if (-not $CustomLayout) {
     Copy-SidecarsFrom -SourceDir $LiteDir

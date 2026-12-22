@@ -13,12 +13,10 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	pkg_flags "github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/dnsresolver"
 	"github.com/nuomiiiii/lite-agent/monitoring"
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 	"github.com/nuomiiiii/lite-agent/runtimeconfig"
-	"github.com/nuomiiiii/lite-agent/terminal"
 	"github.com/nuomiiiii/lite-agent/utils"
 	"github.com/nuomiiiii/lite-agent/ws"
 )
@@ -37,25 +35,20 @@ const (
 	websocketPongWait           = 60 * time.Second
 	websocketHandshakeAliveWait = 10 * time.Second
 	websocketReconnectDelay     = 1500 * time.Millisecond
-	remoteWebSocketReadLimit    = 2 << 20
 )
 
-var v2BasePullCapabilities = []string{"exec", "ping", "route", "message", "event", "remote", "files", "config"}
+var v2BasePullCapabilities = []string{"ping", "route", "message", "event", "config"}
 
 func currentV2PullCapabilities() ([]string, map[string]int) {
 	caps := append([]string(nil), v2BasePullCapabilities...)
-	versions := map[string]int{}
+	versions := map[string]int{
+		v2.CapabilityFirewall:          v2.FirewallVersion,
+		v2.CapabilityServiceProtection: v2.ServiceProtectionVersion,
+	}
 	if vlessReverseAvailable() {
 		caps = append(caps, v2.CapabilityVLESSReverse)
 	}
-	if pkg_flags.RemoteControlEnabled() {
-		caps = append(caps, v2.CapabilityMCPFull)
-		versions[v2.CapabilityMCPFull] = v2.MCPFullVersion
-		caps = append(caps, v2.CapabilityFirewall)
-		versions[v2.CapabilityFirewall] = v2.FirewallVersion
-		caps = append(caps, v2.CapabilityServiceProtection)
-		versions[v2.CapabilityServiceProtection] = v2.ServiceProtectionVersion
-	}
+	caps = append(caps, v2.CapabilityFirewall, v2.CapabilityServiceProtection)
 	return caps, versions
 }
 
@@ -436,100 +429,6 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 		return true
 	}
 	switch method {
-	case v2.MethodAgentExec:
-		var p struct {
-			TaskID  string `json:"task_id"`
-			Command string `json:"command"`
-		}
-		if err := v2.BindParams(params, &p); err != nil {
-			forgetV2Event(eventID)
-			log.Printf("bad v2 exec params: %v", err)
-			return false
-		}
-		run, ack := acceptTask(p.TaskID)
-		if run {
-			go executeAcceptedTask(p.TaskID, p.Command)
-		}
-		if !ack {
-			forgetV2Event(eventID)
-			return false
-		}
-		return true
-	case v2.MethodAgentMCPExec:
-		var p v2.MCPExecParams
-		if err := v2.BindParams(params, &p); err != nil {
-			forgetV2Event(eventID)
-			log.Printf("bad v2 mcp exec params: %v", err)
-			return false
-		}
-		run, ack := acceptMCPExec(p)
-		if run {
-			go executeMCPExec(p)
-		}
-		if !ack {
-			forgetV2Event(eventID)
-			return false
-		}
-		return true
-	case v2.MethodAgentMCPCancel:
-		var p v2.MCPCancelParams
-		if err := v2.BindParams(params, &p); err != nil {
-			forgetV2Event(eventID)
-			log.Printf("bad v2 mcp cancel params: %v", err)
-			return false
-		}
-		_ = cancelMCPOperation(p.OperationID)
-		return true
-	case v2.MethodAgentMCPRenew:
-		var p v2.MCPRenewParams
-		if err := v2.BindParams(params, &p); err != nil {
-			forgetV2Event(eventID)
-			log.Printf("bad v2 mcp renew params: %v", err)
-			return false
-		}
-		renewMCPLease(p.LeaseID, parseMCPDeadline(p.ExecutionLeaseDeadline))
-		return true
-	case v2.MethodAgentMCPRevoke:
-		var p v2.MCPRevokeParams
-		if err := v2.BindParams(params, &p); err != nil {
-			forgetV2Event(eventID)
-			log.Printf("bad v2 mcp revoke params: %v", err)
-			return false
-		}
-		revokeMCPLease(p.LeaseID)
-		return true
-	case v2.MethodAgentMCPFile:
-		var p v2.MCPFileParams
-		if err := v2.BindParams(params, &p); err != nil {
-			forgetV2Event(eventID)
-			log.Printf("bad v2 mcp file params: %v", err)
-			return false
-		}
-		run, ack := acceptMCPFile(p)
-		if run {
-			go executeMCPFile(p)
-		}
-		if !ack {
-			forgetV2Event(eventID)
-			return false
-		}
-		return true
-	case v2.MethodAgentMCPTransfer:
-		var p v2.MCPTransferParams
-		if err := v2.BindParams(params, &p); err != nil {
-			forgetV2Event(eventID)
-			log.Printf("bad v2 mcp transfer params: %v", err)
-			return false
-		}
-		run, ack := acceptMCPTransfer(p)
-		if run {
-			go executeMCPTransfer(p)
-		}
-		if !ack {
-			forgetV2Event(eventID)
-			return false
-		}
-		return true
 	case v2.MethodAgentPing:
 		var p struct {
 			TaskID uint   `json:"ping_task_id"`
@@ -549,14 +448,6 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 			return true
 		} else {
 			log.Printf("bad v2 route params: %v", err)
-		}
-	case v2.MethodAgentRemote:
-		var p v2.RemoteRequestParams
-		if err := v2.BindParams(params, &p); err == nil && p.RequestID != "" && p.Ticket != "" {
-			go establishRemoteConnection(flags.Token, p.RequestID, p.Ticket, flags.Endpoint)
-			return true
-		} else {
-			log.Printf("bad v2 remote params: %v", err)
 		}
 	case v2.MethodAgentConfig:
 		var p v2.ConfigParams
@@ -584,25 +475,6 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 		log.Printf("unknown v2 event method %s", method)
 	}
 	return false
-}
-
-func establishRemoteConnection(token, id, ticket, endpoint string) {
-	endpoint = strings.TrimSuffix(endpoint, "/") + "/api/clients/remote"
-	endpoint = "ws" + strings.TrimPrefix(endpoint, "http")
-	if convertedEndpoint, err := utils.ConvertIDNToASCII(endpoint); err == nil {
-		endpoint = convertedEndpoint
-	} else {
-		log.Printf("Warning: Failed to convert remote WebSocket IDN to ASCII: %v", err)
-	}
-	headers := remoteAuthorizationHeader(token, id, ticket)
-	conn, _, err := newWSDialer().Dial(endpoint, headers)
-	if err != nil {
-		log.Println("Failed to establish remote connection:", err)
-		return
-	}
-	conn.SetReadLimit(remoteWebSocketReadLimit)
-	terminal.StartRemoteSession(conn)
-	_ = conn.Close()
 }
 
 // newWSDialer 构造统一的 WebSocket 拨号器（自定义解析、IPv4/IPv6 动态排序、可选 TLS 忽略）

@@ -15,9 +15,7 @@ import (
 	"time"
 
 	"github.com/blang/semver"
-	"github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/dnsresolver"
-	"github.com/nuomiiiii/lite-agent/remotecontrol"
 )
 
 var (
@@ -565,14 +563,9 @@ func CheckAndUpdate() error {
 	return checkAndUpdateStable(currentVersion)
 }
 
-func persistRemoteControlBeforeReplace(cmdPath string) error {
-	return remotecontrol.WriteAtomic(remotecontrol.PathForExecutable(cmdPath), flags_pkg.RemoteControlEnabled())
-}
-
 var (
-	persistRemoteControlState = persistRemoteControlBeforeReplace
-	assetAPIBaseURL           = githubAPIBaseURL
-	assetHTTPClient           = func() *http.Client {
+	assetAPIBaseURL = githubAPIBaseURL
+	assetHTTPClient = func() *http.Client {
 		return dnsresolver.GetHTTPClient(assetDownloadTimeout)
 	}
 	updateBinaryTo = streamUpdateBinaryTo
@@ -729,8 +722,5 @@ func swapExecutableFile(newPath, cmdPath string) error {
 }
 
 func replaceAgentBinary(rel *releaseAssetDownload, cmdPath string) error {
-	if err := persistRemoteControlState(cmdPath); err != nil {
-		return fmt.Errorf("persist remote-control state before replacing binary: %w", err)
-	}
 	return updateBinaryTo(rel, cmdPath)
 }
