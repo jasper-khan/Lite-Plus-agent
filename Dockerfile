@@ -19,5 +19,5 @@ ENV GODEBUG=disablethp=1
 ENTRYPOINT ["/app/Lite-Plus-agent"]
 # 运行时请指定参数
 # Please specify parameters at runtime.
-# eg: docker run lite-plus-agent -e example.com -t token --enable-remote-control=false
+# eg: docker run ghcr.io/jasper-khan/lite-plus-agent:latest -e example.com -t token
 CMD ["--help"]

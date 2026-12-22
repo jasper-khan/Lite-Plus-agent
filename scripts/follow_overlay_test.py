@@ -31,13 +31,13 @@ THEIRS_TEST = """\t\t{"2.3.10.0+abc1234", "2.3.10.0", false},
 OURS_README = """当前稳定版本：`0.0.0.6`
 
 ```bash
-docker pull ghcr.io/nuomiiiii/lite-plus-agent:0.0.0.6
+docker pull ghcr.io/jasper-khan/lite-plus-agent:0.0.0.6
 ```
 
 | `0.0.0.6` | Plus only. |
 | `2.3.10.0` | 修复 CVE-2026-111943。当前 Agent 不受该问题影响，此次一并跟进。 |
 
-完整发布记录和升级说明请查看 [GitHub Releases](https://github.com/nuomiiiii/Lite-Plus-agent/releases)。
+完整发布记录和升级说明请查看 [GitHub Releases](https://github.com/jasper-khan/Lite-Plus-agent/releases)。
 """
 
 THEIRS_README = """当前稳定版本：`2.3.10.1`

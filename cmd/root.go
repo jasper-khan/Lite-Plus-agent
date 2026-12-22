@@ -285,7 +285,7 @@ func init() {
 	RootCmd.PersistentFlags().BoolVar(&flags.EnableGPU, "gpu", false, "Enable detailed GPU monitoring (usage, memory, multi-GPU support)")
 	RootCmd.PersistentFlags().BoolVar(&flags.ShowWarning, "show-warning", false, "Deprecated; ignored")
 	_ = RootCmd.PersistentFlags().MarkHidden("show-warning")
-	_ = RootCmd.PersistentFlags().MarkDeprecated("show-warning", "Windows no longer shows a remote-control toast")
+	_ = RootCmd.PersistentFlags().MarkDeprecated("show-warning", "deprecated and ignored")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomIpv4, "custom-ipv4", "", "Custom IPv4 address to use")
 	RootCmd.PersistentFlags().StringVar(&flags.CustomIpv6, "custom-ipv6", "", "Custom IPv6 address to use")
 	RootCmd.PersistentFlags().BoolVar(&flags.GetIpAddrFromNic, "get-ip-addr-from-nic", false, "Get IP address from network interface")

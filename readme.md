@@ -1,10 +1,8 @@
 # Lite-Plus-agent
 
-Lite-Plus 的跨平台节点监控与节点管理 Agent。本仓库版本在基础监控之外，支持安全远程终端、文件管理、远程命令、Cloudflare Access、在线配置下发、配置结果回执，以及双核节点管理。
+Lite-Plus 的跨平台节点监控与节点管理 Agent。本仓库版本在基础监控之外，支持主机入站防火墙、服务防护、Cloudflare Access、在线配置下发、配置结果回执，以及双核节点管理。
 
 当前稳定版本：`0.2.2.3`
-
-使用 MCP 代理功能，Lite需升级至 2.3.3 或更高版本。
 
 ## 安装与升级
 
@@ -15,13 +13,12 @@ Lite-Plus 的跨平台节点监控与节点管理 Agent。本仓库版本在基�
 也可以直接调用安装脚本：
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main/install.sh) \
+bash <(curl -sL https://raw.githubusercontent.com/jasper-khan/Lite-Plus-agent/main/install.sh) \
   --endpoint "https://example.com" \
-  --token "your-token" \
-  --enable-remote-control=false
+  --token "your-token"
 ```
 
-安装脚本支持 Linux、macOS 和 FreeBSD，并可通过 `--install-dir`、`--install-service-name`、`--install-ghproxy`、`--install-version` 调整安装过程。需要开启远程控制时，把 `--enable-remote-control=false` 换成 `--enable-remote-control`。
+安装脚本支持 Linux、macOS 和 FreeBSD，并可通过 `--install-dir`、`--install-service-name`、`--install-ghproxy`、`--install-version` 调整安装过程。
 
 ### 从 komari-agent 迁移
 
@@ -30,20 +27,20 @@ bash <(curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main
 主控地址没变：
 
 ```bash
-curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main/migrate.sh | sudo bash
+curl -sL https://raw.githubusercontent.com/jasper-khan/Lite-Plus-agent/main/migrate.sh | sudo bash
 ```
 
 主控换了新地址：
 
 ```bash
-curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main/migrate.sh | sudo bash -s -- \
+curl -sL https://raw.githubusercontent.com/jasper-khan/Lite-Plus-agent/main/migrate.sh | sudo bash -s -- \
   --endpoint "https://lite.example.com"
 ```
 
 Windows：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main/migrate.ps1 -UseBasicParsing -OutFile 'migrate.ps1'; & .\migrate.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/jasper-khan/Lite-Plus-agent/main/migrate.ps1 -UseBasicParsing -OutFile 'migrate.ps1'; & .\migrate.ps1"
 ```
 
 新地址同样追加 `--endpoint "https://lite.example.com"`。GitHub 访问困难时可加 `--install-ghproxy`。不要给迁移脚本传 `--token`，也不要改安装目录或服务名，否则不会按原节点接手，也不会卸掉上游 Agent。
@@ -53,27 +50,26 @@ Docker 请用原来的 `-e` `-t` 重建 Lite-Plus-agent 容器，不要在容器
 ### Docker
 
 ```bash
-docker pull ghcr.io/nuomiiiii/lite-plus-agent:latest
+docker pull ghcr.io/jasper-khan/lite-plus-agent:latest
 ```
 
 也可以拉取固定版本：
 
 ```bash
-docker pull ghcr.io/nuomiiiii/lite-plus-agent:0.2.2.3
+docker pull ghcr.io/jasper-khan/lite-plus-agent:0.2.2.3
 ```
 
 容器的启动参数、宿主机目录挂载和节点 Token 请以 Lite 后台生成的部署命令为准。未禁用自动更新时，容器内的正式版会自行替换程序；也可以拉取新镜像并重建容器。
 
 ### 二进制运行
 
-从 [Releases](https://github.com/nuomiiiii/Lite-Plus-agent/releases) 下载与系统和架构匹配的文件，赋予执行权限后启动：
+从 [Releases](https://github.com/jasper-khan/Lite-Plus-agent/releases) 下载与系统和架构匹配的文件，赋予执行权限后启动：
 
 ```bash
 chmod +x ./Lite-Plus-agent-linux-amd64
 ./Lite-Plus-agent-linux-amd64 \
   --endpoint "https://example.com" \
-  --token "your-token" \
-  --enable-remote-control=false
+  --token "your-token"
 ```
 
 未禁用自动更新的二进制安装会自动检查稳定版本，也可以通过 Lite 面板发起 Agent 更新。自动更新只替换程序文件，不会修改服务启动参数、容器参数或节点 Token。
@@ -81,19 +77,15 @@ chmod +x ./Lite-Plus-agent-linux-amd64
 ## 主要能力
 
 - 上报 CPU、内存、磁盘、网络、负载、进程、GPU、系统信息和累计流量等节点数据。
-- 执行 Lite 下发的延迟监测、任务和批量命令。
-- 支持独立远程终端、窗口尺寸同步、目录浏览、文件上传下载、文件与目录复制等远程管理能力。
+- 执行 Lite 下发的延迟监测任务。
+- 支持主机入站防火墙与服务防护能力。
 - 支持从 Lite 在线热更新可下发配置，并回报当前生效配置和应用结果。
-- 支持 Cloudflare Access Service Token；主连接、数据上报、任务结果和远程管理请求均可携带认证头。
+- 支持 Cloudflare Access Service Token；主连接、数据上报和任务结果请求均可携带认证头。
 - 支持 v2 协议压缩、IPv4/IPv6 连接偏好、自定义 DNS、自定义上报 IP 和网卡筛选。
 
-## 远程管理与安全
+## 运行与安全
 
 - Agent 只主动连接配置的 Lite Server，不监听公网控制端口。
-- 远程终端、文件管理和远程命令由节点本地开关控制：`--enable-remote-control` / `remote_control_enabled`。Lite 后台一键安装会明确写入开启或关闭；没勾选时写入 `--enable-remote-control=false`。
-- 已安装节点如果只有 `-e -t`、从未写过 `--disable-web-ssh`，升级后远程控制保持开启。旧配置里的 `disable_web_ssh` 会迁成 `remote_control_enabled`。
-- 远程终端和文件管理继续受站点「允许远程管理」、管理员登录、2FA 和一次性票据保护。节点未启用远程控制时，终端、文件和 exec 都会被拒绝。
-- 文件操作会拦截符号链接、文件系统根目录、复制到自身、目标已存在等危险情况；列表支持分页，上传下载有并发和大小上限。
 
 > 从 `2.1.6` 或更早版本升级时，如果节点仍使用旧 Token，应先升级 Lite Server/Web，再在后台轮换节点 Token，并在 24 小时内重新执行该节点的部署命令。仅等待 Agent 自动更新不会替换服务或容器中的 Token。
 
@@ -123,7 +115,6 @@ export AGENT_TOKEN="your-token"
   "token": "your-token",
   "interval": 3,
   "disable_auto_update": false,
-  "remote_control_enabled": false,
   "ignore_unsafe_cert": false
 }
 ```
@@ -138,7 +129,6 @@ export AGENT_TOKEN="your-token"
 | `token` | `AGENT_TOKEN` | `--token`, `-t` | 节点 Token |
 | `interval` | `AGENT_INTERVAL` | `--interval`, `-i` | 数据采集间隔，单位秒 |
 | `disable_auto_update` | `AGENT_DISABLE_AUTO_UPDATE` | `--disable-auto-update` | 禁用自动更新 |
-| `remote_control_enabled` | `AGENT_REMOTE_CONTROL_ENABLED` | `--enable-remote-control` | 启用远程终端、文件和命令；新装请显式写 `true` 或 `false` |
 | `ignore_unsafe_cert` | `AGENT_IGNORE_UNSAFE_CERT` | `--ignore-unsafe-cert`, `-u` | 忽略不安全证书 |
 | `max_retries` | `AGENT_MAX_RETRIES` | `--max-retries`, `-r` | 最大重试次数 |
 | `reconnect_interval` | `AGENT_RECONNECT_INTERVAL` | `--reconnect-interval`, `-c` | 重连间隔，单位秒 |
@@ -183,21 +173,20 @@ Agent 会向 Lite 回报当前实际生效的配置。保存配置后，状态�
 
 在线配置会校验取值，其中采集间隔为 `1` 至 `3600` 秒；流量重置日为 `0` 或 `1` 至 `31`。文本配置会拒绝控制字符和超长内容。
 
-以下七项属于安装或安全边界，可以由 Lite 保留以便以后重新安装，但**不能远程下发修改**：
+以下六项属于安装或安全边界，可以由 Lite 保留以便以后重新安装，但**不能远程下发修改**：
 
-1. 启用远程控制 `remote_control_enabled`
-2. 忽略不安全证书 `ignore_unsafe_cert`
-3. 禁用自动更新 `disable_auto_update`
-4. 从网卡获取 IP `get_ip_addr_from_nic`
-5. GitHub 代理
-6. 安装目录
-7. 服务名
+1. 忽略不安全证书 `ignore_unsafe_cert`
+2. 禁用自动更新 `disable_auto_update`
+3. 从网卡获取 IP `get_ip_addr_from_nic`
+4. GitHub 代理
+5. 安装目录
+6. 服务名
 
 在线配置与状态同步：Lite 需升级至 Lite 2.3.1 或更高版本。
 
 ## 自动更新
 
-本仓库构建的 Agent 默认从 `nuomiiiii/Lite-Plus-agent` 的 GitHub Releases 检查稳定版本，并只下载与当前系统和架构匹配的 `Lite-Plus-agent-*` 文件。已安装的 Lite-Plus-agent 不会再去 Lite-agent 或 komari-agent 仓查找更新。
+本仓库构建的 Agent 默认从 `jasper-khan/Lite-Plus-agent` 的 GitHub Releases 检查稳定版本，并只下载与当前系统和架构匹配的 `Lite-Plus-agent-*` 文件。已安装的 Lite-Plus-agent 不会再去上游仓库查找更新。
 
 以下任一方式可禁用自动更新：
 
@@ -244,4 +233,4 @@ Client ID 与 Client Secret 必须成对配置，可以选择命令行参数、�
 | `0.0.2.1` | 修复勾了「同时放行该端口」时，同一条放行会被写进防火墙两次的 bug。 |
 | `0.0.2.0` | Linux 入站由 Plus 接管：已有 iptables-nft 入站时进同一张表，只有 nft inet filter 时接到同一条 input 链，干净机器走 nft；ufw / firewalld 走各自后端。 |
 
-完整发布记录和升级说明请查看 [GitHub Releases](https://github.com/nuomiiiii/Lite-Plus-agent/releases)。
+完整发布记录和升级说明请查看 [GitHub Releases](https://github.com/jasper-khan/Lite-Plus-agent/releases)。

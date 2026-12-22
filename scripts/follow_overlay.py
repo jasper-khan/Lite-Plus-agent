@@ -120,8 +120,8 @@ def rewrite_versions(root: pathlib.Path, new: str, tag: str) -> None:
     if n != 1:
         raise SystemExit("did not find current version in readme.md")
     r, n = re.subn(
-        r"docker pull ghcr.io/nuomiiiii/lite-plus-agent:\d+\.\d+\.\d+\.\d+",
-        f"docker pull ghcr.io/nuomiiiii/lite-plus-agent:{new}",
+        r"docker pull ghcr.io/jasper-khan/lite-plus-agent:\d+\.\d+\.\d+\.\d+",
+        f"docker pull ghcr.io/jasper-khan/lite-plus-agent:{new}",
         r,
         count=1,
     )

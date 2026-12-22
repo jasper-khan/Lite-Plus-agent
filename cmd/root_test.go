@@ -269,7 +269,8 @@ func TestLoadEffectiveConfigNodemgtUDPProbe(t *testing.T) {
 	}
 
 	t.Setenv("AGENT_NODEMGT_UDP_PROBE", "127.0.0.1:9")
-	config = &pkg_flags.Config{ConfigFile: configPath}
+	config = validRuntimeConfig()
+	config.ConfigFile = configPath
 	command = &cobra.Command{Use: "test"}
 	command.Flags().StringVar(&config.NodemgtUDPProbe, "nodemgt-udp-probe", "", "")
 	command.Flags().StringVar(&config.ConfigFile, "config", configPath, "")
