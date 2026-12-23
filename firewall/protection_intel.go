@@ -33,12 +33,13 @@ const (
 )
 
 var (
-	intelHTTPClient = &http.Client{Timeout: intelHTTPTimeout}
-	intelSyncMu     sync.Mutex
-	intelSchedMu    sync.Mutex
-	intelSchedStop  chan struct{}
-	intelSchedKey   string
-	intelCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	intelHTTPClient   = &http.Client{Timeout: intelHTTPTimeout}
+	intelSyncMu       sync.Mutex
+	intelSchedMu      sync.Mutex
+	intelSchedStop    chan struct{}
+	intelSchedKey     string
+	intelNeedsCleanup bool
+	intelCGNAT        = netip.MustParsePrefix("100.64.0.0/10")
 )
 
 type persistedIntelMeta struct {
@@ -173,12 +174,30 @@ func saveProtectionIntelSnapshot(ipv4, ipv6 []string) error {
 	return os.Rename(tmp, protectionIntelListPath())
 }
 
+func intelCleanupPendingLocked(state *persistedProtection) bool {
+	if state != nil && state.RuntimeEnabled && state.Config.Enabled && intelEnabled(state.Config) {
+		return false
+	}
+	if intelNeedsCleanup {
+		return true
+	}
+	if _, err := os.Stat(bootPath(protectionIntelBootFile)); err == nil {
+		return true
+	}
+	meta := loadIntelMeta()
+	return meta.Status.Active || meta.AppliedFP != ""
+}
+
 func currentProtectionIntelStatusLocked(state *persistedProtection) *v2.ProtectionIntelStatus {
 	meta := loadIntelMeta()
 	st := meta.Status
 	st.Enabled = state != nil && state.Config.Enabled && intelEnabled(state.Config)
 	if runtime.GOOS == "linux" && lookPath("nft") {
-		st.Active = intelTableLive()
+		if live, err := probeIntelTableLive(); err != nil {
+			st.Active = meta.Status.Active || intelNeedsCleanup
+		} else {
+			st.Active = live
+		}
 	} else if !st.Enabled || state == nil || !state.RuntimeEnabled {
 		st.Active = false
 	}
@@ -253,7 +272,8 @@ func reconcileProtectionIntelLocked(state *persistedProtection, forceApply bool)
 	srcURL, commitURL, interval, _ := effectiveIntelConfig(state.Config.Intel)
 	meta := loadIntelMeta()
 	wantFP := intelAppliedFP(meta.Status.SHA256, state.Config.Whitelist)
-	needApply := forceApply || (lookPath("nft") && !intelTableLive()) || (meta.AppliedFP != "" && meta.AppliedFP != wantFP)
+	live, probeErr := probeIntelTableLive()
+	needApply := forceApply || (probeErr == nil && !live) || (meta.AppliedFP != "" && meta.AppliedFP != wantFP)
 	if needApply {
 		if err := applyCachedProtectionIntelLocked(state); err != nil && !os.IsNotExist(err) {
 			return err

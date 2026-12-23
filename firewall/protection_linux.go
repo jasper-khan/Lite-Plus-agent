@@ -727,7 +727,7 @@ func persistProtectionBootLocked() error {
 	if err := os.WriteFile(bootPath(protectionBootFile), []byte(body), 0o600); err != nil {
 		return err
 	}
-	if st, err := os.Stat("/etc/nftables.d"); err == nil && st.IsDir() {
+	if st, err := os.Stat(nftablesDropinDir); err == nil && st.IsDir() {
 		_ = os.WriteFile(protectionDropin, []byte(body), 0o644)
 	}
 	return nil

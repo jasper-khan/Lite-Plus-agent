@@ -65,12 +65,33 @@ func writeIntelSetBlock(b *strings.Builder, name, typ string, elems []string) {
 	b.WriteString("  }\n")
 }
 
-func intelTableLive() bool {
-	if !lookPath("nft") {
+func nftTableDefinitelyMissing(err error) bool {
+	if err == nil {
 		return false
 	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such file or directory") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "no such table")
+}
+
+func probeIntelTableLive() (bool, error) {
+	if !lookPath("nft") {
+		return false, nil
+	}
 	out, err := runCmd(cmdTimeout, "nft", "list", "table", "inet", protectionIntelNftTable)
-	return err == nil && strings.Contains(out, "table inet "+protectionIntelNftTable)
+	if err == nil {
+		return strings.Contains(out, "table inet "+protectionIntelNftTable), nil
+	}
+	if nftTableDefinitelyMissing(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func intelTableLive() bool {
+	live, err := probeIntelTableLive()
+	return err == nil && live
 }
 
 func applyProtectionIntelLocked(ipv4, ipv6, whitelist []string) error {
@@ -90,20 +111,26 @@ func applyProtectionIntelLocked(ipv4, ipv6, whitelist []string) error {
 	if err := os.WriteFile(bootPath(protectionIntelBootFile), []byte(script), 0o600); err != nil {
 		return err
 	}
-	if st, err := os.Stat("/etc/nftables.d"); err == nil && st.IsDir() {
+	if st, err := os.Stat(nftablesDropinDir); err == nil && st.IsDir() {
 		_ = os.WriteFile(protectionIntelDropin, []byte(script), 0o644)
 	}
 	return nil
 }
 
 func disableProtectionIntelLocked() error {
-	if lookPath("nft") && intelTableLive() {
-		if _, err := runCmd(cmdTimeout, "nft", "delete", "table", "inet", protectionIntelNftTable); err != nil {
-			if intelTableLive() {
-				return fmt.Errorf("删除情报防护表失败: %v", err)
+	if lookPath("nft") {
+		live, listErr := probeIntelTableLive()
+		if listErr != nil || live {
+			if _, delErr := runCmd(cmdTimeout, "nft", "delete", "table", "inet", protectionIntelNftTable); delErr != nil && !nftTableDefinitelyMissing(delErr) {
+				stillLive, recheckErr := probeIntelTableLive()
+				if recheckErr != nil || stillLive {
+					intelNeedsCleanup = true
+					return fmt.Errorf("删除情报防护表失败: %v", delErr)
+				}
 			}
 		}
 	}
+	intelNeedsCleanup = false
 	_ = os.Remove(bootPath(protectionIntelBootFile))
 	_ = os.Remove(protectionIntelDropin)
 	clearIntelAppliedMetaLocked()

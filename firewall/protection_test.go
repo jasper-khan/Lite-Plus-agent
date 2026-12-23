@@ -3,6 +3,7 @@ package firewall
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1123,9 +1124,29 @@ func TestWatchdogPrunesExpiredProtectionStateToDiskOnce(t *testing.T) {
 	}
 }
 
+func installTrapNft(t *testing.T) func() string {
+	t.Helper()
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(dir, "nft_calls.log")
+	script := fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexit 1\n", logFile)
+	if err := os.WriteFile(filepath.Join(binDir, "nft"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() string {
+		b, _ := os.ReadFile(logFile)
+		return string(b)
+	}
+}
+
 func TestProtectionIPv6Prefix64CIDRWhitelistAndBackoff(t *testing.T) {
 	t.Setenv("AGENT_DATA_DIR", t.TempDir())
 	resetProtectionLogTestState()
+	nftCalls := installTrapNft(t)
 	prevSync := protectionBanSyncTest
 	protectionBanSyncTest = func(*persistedProtection) error { return nil }
 	defer func() { protectionBanSyncTest = prevSync }()
@@ -1191,11 +1212,15 @@ func TestProtectionIPv6Prefix64CIDRWhitelistAndBackoff(t *testing.T) {
 	if len(st.Reasons) != 0 || len(st.Offenses) != 0 {
 		t.Fatalf("unban /64 must clear reasons and offenses: reasons=%d offenses=%d", len(st.Reasons), len(st.Offenses))
 	}
+	if calls := nftCalls(); calls != "" {
+		t.Fatalf("unexpected real nft calls during mocked unit test:\n%s", calls)
+	}
 }
 
 func TestProtectionIPv6Prefix64UnbanResetsLogCounters(t *testing.T) {
 	t.Setenv("AGENT_DATA_DIR", t.TempDir())
 	resetProtectionLogTestState()
+	nftCalls := installTrapNft(t)
 	prevSync := protectionBanSyncTest
 	protectionBanSyncTest = func(*persistedProtection) error { return nil }
 	defer func() { protectionBanSyncTest = prevSync }()
@@ -1265,6 +1290,96 @@ func TestProtectionIPv6Prefix64UnbanResetsLogCounters(t *testing.T) {
 	}
 	if got := len(loadProtection().Reasons); got != 1 {
 		t.Fatalf("3 hits after /64 unban must re-ban, got %d reasons", got)
+	}
+	if calls := nftCalls(); calls != "" {
+		t.Fatalf("unexpected real nft calls during mocked unit test:\n%s", calls)
+	}
+}
+
+func TestProtectionWithdrawWhitelistRestoresGroupBan(t *testing.T) {
+	t.Setenv("AGENT_DATA_DIR", t.TempDir())
+	resetProtectionLogTestState()
+	_, _, _, _, _, _ = setupFakeNft(t)
+	prevSync := protectionBanSyncTest
+	protectionBanSyncTest = func(*persistedProtection) error { return nil }
+	defer func() { protectionBanSyncTest = prevSync }()
+
+	now := time.Now().UTC()
+	snap := ApplyProtectionGroupSnapshot(v2.ProtectionGroupSnapshot{
+		Group:    "g1",
+		Revision: 1,
+		Bans: []v2.ProtectionBanReason{{
+			BanID: "gban-1", EventID: "gban-1", IP: "192.0.2.7", GroupID: "g1",
+			ReasonType: v2.ProtectionReasonShared,
+			CreatedAt:  now.Format(time.RFC3339Nano),
+			ExpiresAt:  now.Add(time.Hour).Format(time.RFC3339Nano),
+			Status:     v2.ProtectionBanActive,
+		}},
+	})
+	if snap.Status != v2.ProtectionStatusOK {
+		t.Fatalf("initial snapshot failed: %+v", snap)
+	}
+	localRes := ProtectionBan(v2.ProtectionBanReason{
+		BanID: "lban-1", EventID: "lban-1", IP: "192.0.2.99",
+		ReasonType: v2.ProtectionReasonSSHAuth,
+		CreatedAt:  now.Format(time.RFC3339Nano),
+		ExpiresAt:  now.Add(time.Hour).Format(time.RFC3339Nano),
+		Status:     v2.ProtectionBanActive,
+	}, 0)
+	if localRes.Status != v2.ProtectionStatusOK {
+		t.Fatalf("local ban failed: %+v", localRes)
+	}
+
+	// Add node-local CIDR whitelist: local ban is dropped, group ban stays persisted but suppressed.
+	add := ApplyProtectionConfig(v2.ProtectionConfig{
+		Revision: 1, Enabled: true, RuntimeEnabled: false, Whitelist: []string{"192.0.2.0/24"},
+	})
+	if add.Status != v2.ProtectionStatusOK {
+		t.Fatalf("add whitelist failed: %+v", add)
+	}
+	st := loadProtection()
+	if len(st.Reasons) != 1 || st.Reasons[0].BanID != "gban-1" {
+		t.Fatalf("expected group ban retained and local ban dropped, got %+v", st.Reasons)
+	}
+	if len(activeIPs(st, now)) != 0 {
+		t.Fatalf("expected 0 active IPs while whitelisted, got %+v", activeIPs(st, now))
+	}
+
+	// Incremental group ban arriving while whitelisted must also be retained (and suppressed).
+	inc := ProtectionBan(v2.ProtectionBanReason{
+		BanID: "gban-2", EventID: "gban-2", IP: "192.0.2.8", GroupID: "g1",
+		ReasonType: v2.ProtectionReasonShared,
+		CreatedAt:  now.Format(time.RFC3339Nano),
+		ExpiresAt:  now.Add(time.Hour).Format(time.RFC3339Nano),
+		Status:     v2.ProtectionBanActive,
+	}, 2)
+	if inc.Status != v2.ProtectionStatusOK {
+		t.Fatalf("incremental group ban failed: %+v", inc)
+	}
+	st = loadProtection()
+	if len(st.Reasons) != 2 || len(activeIPs(st, now)) != 0 {
+		t.Fatalf("expected 2 retained group bans and 0 active while whitelisted, reasons=%d active=%d", len(st.Reasons), len(activeIPs(st, now)))
+	}
+
+	// Withdrawing whitelist restores both unexpired group bans immediately; local ban stays gone.
+	withdraw := ApplyProtectionConfig(v2.ProtectionConfig{
+		Revision: 2, Enabled: true, RuntimeEnabled: false, Whitelist: nil,
+	})
+	if withdraw.Status != v2.ProtectionStatusOK {
+		t.Fatalf("withdraw whitelist failed: %+v", withdraw)
+	}
+	active := activeIPs(loadProtection(), now)
+	if len(active) != 2 {
+		t.Fatalf("expected 2 restored active group bans after whitelist withdraw, got %+v", active)
+	}
+	if _, ok := active["192.0.2.7"]; !ok {
+		t.Fatalf("missing restored ban 192.0.2.7: %+v", active)
+	}
+	if _, ok := active["192.0.2.8"]; !ok {
+		t.Fatalf("missing restored ban 192.0.2.8: %+v", active)
+	}
+	if _, ok := active["192.0.2.99"]; ok {
+		t.Fatalf("revoked local ban 192.0.2.99 must not reappear: %+v", active)
 	}
 }
 

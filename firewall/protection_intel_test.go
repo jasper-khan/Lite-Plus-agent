@@ -132,18 +132,30 @@ func TestFetchProtectionIntelResolvesCommitAndKeepsPriorSnapshotOnError(t *testi
 	}
 }
 
-func setupFakeNft(t *testing.T) (dir string, setLive func(bool), setDeleteFail func(bool), readCounts func() (checks, commits, deletes int), readLastScript func() string) {
+func setupFakeNft(t *testing.T) (dir string, setLive func(bool), setDeleteFail func(bool), setListTimeout func(bool), readCounts func() (checks, commits, deletes int), readLastScript func() string) {
 	t.Helper()
 	if !privileged() {
 		t.Skip("fake nft tests require privileged() == true")
 	}
 	dir = t.TempDir()
 	binDir := filepath.Join(dir, "bin")
+	dropinDir := filepath.Join(dir, "nftables.d")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(dropinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origDropinDir := nftablesDropinDir
+	origProtDropin := protectionDropin
+	origIntelDropin := protectionIntelDropin
+	nftablesDropinDir = dropinDir
+	protectionDropin = filepath.Join(dropinDir, "lite-plus-protection.nft")
+	protectionIntelDropin = filepath.Join(dropinDir, "lite-plus-protection-intel.nft")
+
 	liveFile := filepath.Join(dir, "intel_live")
 	delFailFile := filepath.Join(dir, "del_fail")
+	listTimeoutFile := filepath.Join(dir, "list_timeout")
 	checkLog := filepath.Join(dir, "checks.log")
 	commitLog := filepath.Join(dir, "commits.log")
 	deleteLog := filepath.Join(dir, "deletes.log")
@@ -156,9 +168,14 @@ if [ "$1" = "--version" ]; then
 fi
 if [ "$1" = "list" ] && [ "$2" = "table" ] && [ "$3" = "inet" ] && [ "$4" = "%s" ]; then
   if [ -f "%s" ]; then
+    echo "firewall command timed out" >&2
+    exit 1
+  fi
+  if [ -f "%s" ]; then
     echo "table inet %s {"
     exit 0
   fi
+  echo "Error: No such file or directory" >&2
   exit 1
 fi
 if [ "$1" = "list" ] && [ "$2" = "table" ] && [ "$3" = "inet" ] && [ "$4" = "%s" ]; then
@@ -198,7 +215,7 @@ if [ "$1" = "-f" ] && [ "$2" = "-" ]; then
 fi
 exit 0
 `,
-		protectionIntelNftTable, liveFile, protectionIntelNftTable,
+		protectionIntelNftTable, listTimeoutFile, liveFile, protectionIntelNftTable,
 		protectionNftTable, protectionNftTable,
 		protectionIntelNftTable, deleteLog, delFailFile, liveFile,
 		protectionIntelNftTable, checkLog,
@@ -211,6 +228,10 @@ exit 0
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Cleanup(func() {
 		stopProtectionIntelScheduler()
+		nftablesDropinDir = origDropinDir
+		protectionDropin = origProtDropin
+		protectionIntelDropin = origIntelDropin
+		intelNeedsCleanup = false
 		protectionDirty = false
 		protectionEnableFailAt = time.Time{}
 		protectionEnableDelay = 0
@@ -237,6 +258,13 @@ exit 0
 			_ = os.Remove(delFailFile)
 		}
 	}
+	setListTimeout = func(on bool) {
+		if on {
+			_ = os.WriteFile(listTimeoutFile, []byte("1"), 0o600)
+		} else {
+			_ = os.Remove(listTimeoutFile)
+		}
+	}
 	readCounts = func() (int, int, int) {
 		return countLines(checkLog), countLines(commitLog), countLines(deleteLog)
 	}
@@ -244,12 +272,12 @@ exit 0
 		b, _ := os.ReadFile(lastScript)
 		return string(b)
 	}
-	return dir, setLive, setDeleteFail, readCounts, readLastScript
+	return dir, setLive, setDeleteFail, setListTimeout, readCounts, readLastScript
 }
 
 func TestIntelWatchdogSkipsRepeatedCommitWhenLiveAndUnchanged(t *testing.T) {
 	t.Setenv("AGENT_DATA_DIR", t.TempDir())
-	_, setLive, _, readCounts, _ := setupFakeNft(t)
+	dir, setLive, _, _, readCounts, _ := setupFakeNft(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "192.0.2.10")
@@ -312,6 +340,9 @@ func TestIntelWatchdogSkipsRepeatedCommitWhenLiveAndUnchanged(t *testing.T) {
 	if checks, commits, _ := readCounts(); checks != 1 || commits != 1 {
 		t.Fatalf("expected 1 check/commit to restore missing table, got checks=%d commits=%d", checks, commits)
 	}
+	if _, err := os.Stat(filepath.Join(dir, "nftables.d", "lite-plus-protection-intel.nft")); err != nil {
+		t.Fatalf("expected redirected dropin file to be written: %v", err)
+	}
 	if err := ensureStacks(); err != nil {
 		t.Fatalf("post-restore tick: %v", err)
 	}
@@ -322,7 +353,7 @@ func TestIntelWatchdogSkipsRepeatedCommitWhenLiveAndUnchanged(t *testing.T) {
 
 func TestIntelSyncDiscardsStaleFeedAfterConfigChange(t *testing.T) {
 	t.Setenv("AGENT_DATA_DIR", t.TempDir())
-	_, _, _, _, readLastScript := setupFakeNft(t)
+	_, _, _, _, _, readLastScript := setupFakeNft(t)
 
 	startedA := make(chan struct{})
 	releaseA := make(chan struct{})
@@ -394,7 +425,7 @@ func TestIntelSyncDiscardsStaleFeedAfterConfigChange(t *testing.T) {
 
 func TestDisableIntelFailureReturnsErrorAndReportsActive(t *testing.T) {
 	t.Setenv("AGENT_DATA_DIR", t.TempDir())
-	_, setLive, setDeleteFail, readCounts, _ := setupFakeNft(t)
+	_, setLive, setDeleteFail, _, readCounts, _ := setupFakeNft(t)
 
 	state := loadProtection()
 	state.RuntimeEnabled = true
@@ -429,4 +460,101 @@ func TestDisableIntelFailureReturnsErrorAndReportsActive(t *testing.T) {
 	if got := loadProtection().ConfigAppliedRevision; got != 1 {
 		t.Fatalf("failed apply must not advance ConfigAppliedRevision: got %d want 1", got)
 	}
+}
+
+func TestDisableIntelWhenListTimesOutDeletesAndWatchdogRetries(t *testing.T) {
+	t.Run("list timeout still deletes table", func(t *testing.T) {
+		t.Setenv("AGENT_DATA_DIR", t.TempDir())
+		_, setLive, _, setListTimeout, readCounts, _ := setupFakeNft(t)
+		state := loadProtection()
+		state.RuntimeEnabled = true
+		state.Config = v2.ProtectionConfig{
+			Revision:       1,
+			Enabled:        true,
+			RuntimeEnabled: true,
+			Intel:          &v2.ProtectionIntelConfig{Enabled: true, SourceURL: "https://example.com/feed", SyncIntervalHours: 6},
+		}
+		state.ConfigAppliedRevision = 1
+		if err := saveProtection(state); err != nil {
+			t.Fatal(err)
+		}
+		setLive(true)
+		setListTimeout(true)
+
+		res := ApplyProtectionConfig(v2.ProtectionConfig{
+			Revision:       2,
+			Enabled:        true,
+			RuntimeEnabled: true,
+			Intel:          &v2.ProtectionIntelConfig{Enabled: false, SourceURL: "https://example.com/feed", SyncIntervalHours: 6},
+		})
+		if res.Status != v2.ProtectionStatusOK {
+			t.Fatalf("expected delete to succeed despite list timeout, got %+v", res)
+		}
+		if _, _, deletes := readCounts(); deletes != 1 {
+			t.Fatalf("expected 1 delete attempt during list timeout, got %d", deletes)
+		}
+		setListTimeout(false)
+		if intelTableLive() {
+			t.Fatal("intel table must be deleted even when initial list timed out")
+		}
+	})
+
+	t.Run("list timeout plus delete failure retries in watchdog", func(t *testing.T) {
+		t.Setenv("AGENT_DATA_DIR", t.TempDir())
+		_, setLive, setDeleteFail, setListTimeout, readCounts, _ := setupFakeNft(t)
+		state := loadProtection()
+		state.RuntimeEnabled = true
+		state.Config = v2.ProtectionConfig{
+			Revision:       1,
+			Enabled:        true,
+			RuntimeEnabled: true,
+			Intel:          &v2.ProtectionIntelConfig{Enabled: true, SourceURL: "https://example.com/feed", SyncIntervalHours: 6},
+		}
+		state.ConfigAppliedRevision = 1
+		if err := saveProtection(state); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bootPath(protectionIntelBootFile), []byte("stub"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setLive(true)
+		setListTimeout(true)
+		setDeleteFail(true)
+
+		res := ApplyProtectionConfig(v2.ProtectionConfig{
+			Revision:       2,
+			Enabled:        true,
+			RuntimeEnabled: true,
+			Intel:          &v2.ProtectionIntelConfig{Enabled: false, SourceURL: "https://example.com/feed", SyncIntervalHours: 6},
+		})
+		if res.Status != v2.ProtectionStatusError || res.Intel == nil || res.Intel.Enabled || !res.Intel.Active {
+			t.Fatalf("expected error with enabled=false active=true, got %+v", res)
+		}
+		if got := loadProtection().ConfigAppliedRevision; got != 1 {
+			t.Fatalf("ConfigAppliedRevision = %d, want 1", got)
+		}
+		if !intelNeedsCleanup {
+			t.Fatal("intelNeedsCleanup must be set after failed delete")
+		}
+		setListTimeout(false)
+		setDeleteFail(false)
+		protectionDirty = false
+		if err := ensureStacks(); err != nil {
+			t.Fatalf("watchdog cleanup tick: %v", err)
+		}
+		if intelTableLive() || intelNeedsCleanup {
+			t.Fatalf("watchdog must finish deleting orphaned intel table: live=%v pending=%v", intelTableLive(), intelNeedsCleanup)
+		}
+		if _, err := os.Stat(bootPath(protectionIntelBootFile)); !os.IsNotExist(err) {
+			t.Fatalf("expected intel boot file removed after cleanup, err=%v", err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := ensureStacks(); err != nil {
+				t.Fatalf("post-cleanup tick %d: %v", i, err)
+			}
+		}
+		if _, _, deletes := readCounts(); deletes != 2 {
+			t.Fatalf("expected exactly 2 delete calls (1 failed + 1 cleanup), got %d", deletes)
+		}
+	})
 }

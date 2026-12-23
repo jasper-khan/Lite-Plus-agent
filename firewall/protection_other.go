@@ -76,6 +76,8 @@ func applyProtectionIntelLocked([]string, []string, []string) error { return nil
 
 func disableProtectionIntelLocked() error { return nil }
 
+func probeIntelTableLive() (bool, error) { return false, nil }
+
 func intelTableLive() bool { return false }
 
 func skipProtectionInetTable(table string) bool {

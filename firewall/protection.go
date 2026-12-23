@@ -22,10 +22,8 @@ const (
 	protectionSetV6            = "ban6"
 	protectionSetV6Prefix64    = "ban6_64"
 	protectionBootFile         = "protection-boot.nft"
-	protectionDropin           = "/etc/nftables.d/lite-plus-protection.nft"
 	protectionIntelNftTable    = "liteplus_protection_intel"
 	protectionIntelBootFile    = "protection-intel-boot.nft"
-	protectionIntelDropin      = "/etc/nftables.d/lite-plus-protection-intel.nft"
 	protectionOffenseLimit     = 16384
 	protectionNflogGroup       = 4242
 	protectionHookPrio         = -200
@@ -35,6 +33,9 @@ const (
 )
 
 var (
+	nftablesDropinDir      = "/etc/nftables.d"
+	protectionDropin       = "/etc/nftables.d/lite-plus-protection.nft"
+	protectionIntelDropin  = "/etc/nftables.d/lite-plus-protection-intel.nft"
 	protectionDirty        bool
 	protectionRuntimeOK    bool
 	protectionEnableFailAt time.Time
@@ -331,7 +332,7 @@ func ProtectionUnban(p v2.ProtectionUnbanParams) v2.ProtectionResultParams {
 			return result
 		}
 		markProtectionDirty()
-		if err := syncProtectionBansLocked(state); err != nil {
+		if err := applyProtectionBans(state); err != nil {
 			result.Status = v2.ProtectionStatusError
 			result.Error = err.Error()
 			return result
@@ -411,7 +412,7 @@ func ProtectionUnban(p v2.ProtectionUnbanParams) v2.ProtectionResultParams {
 		return result
 	}
 	markProtectionDirty()
-	if err := syncProtectionBansLocked(state); err != nil {
+	if err := applyProtectionBans(state); err != nil {
 		result.Status = v2.ProtectionStatusError
 		result.Error = err.Error()
 		return result
@@ -464,7 +465,7 @@ func ApplyProtectionGroupSnapshot(snap v2.ProtectionGroupSnapshot) v2.Protection
 		return result
 	}
 	markProtectionDirty()
-	if err := syncProtectionBansLocked(state); err != nil {
+	if err := applyProtectionBans(state); err != nil {
 		result.Status = v2.ProtectionStatusError
 		result.Error = err.Error()
 		return result
@@ -513,7 +514,7 @@ func restoreProtectionLocked(force bool) error {
 			if err := disableProtectionRuntimeLocked(state); err != nil {
 				return err
 			}
-		} else if lookPath("nft") && intelTableLive() {
+		} else if lookPath("nft") && (intelTableLive() || intelCleanupPendingLocked(state)) {
 			if err := disableProtectionIntelLocked(); err != nil {
 				return err
 			}
@@ -530,6 +531,11 @@ func restoreProtectionLocked(force bool) error {
 		if state.Config.Enabled && intelEnabled(state.Config) {
 			if err := reconcileProtectionIntelLocked(state, false); err != nil {
 				logProtection("intel restore: %v", err)
+			}
+		} else if intelCleanupPendingLocked(state) {
+			stopProtectionIntelScheduler()
+			if err := disableProtectionIntelLocked(); err != nil {
+				logProtection("intel cleanup: %v", err)
 			}
 		}
 		startProtectionLogLocked(state, false)
@@ -551,7 +557,7 @@ func restoreProtectionLocked(force bool) error {
 		}
 	} else {
 		stopProtectionIntelScheduler()
-		if lookPath("nft") && intelTableLive() {
+		if lookPath("nft") && (intelTableLive() || intelCleanupPendingLocked(state)) {
 			if err := disableProtectionIntelLocked(); err != nil {
 				logProtection("intel disable: %v", err)
 			}
@@ -613,7 +619,7 @@ func upsertBanLocked(state *persistedProtection, reason v2.ProtectionBanReason) 
 	if reason.Status == "" {
 		reason.Status = v2.ProtectionBanActive
 	}
-	if isWhitelisted(state, ip) {
+	if reason.GroupID == "" && isWhitelisted(state, ip) {
 		return activeReasonsForIP(state, ip), nil
 	}
 	now := time.Now().UTC()
@@ -653,6 +659,9 @@ func upsertBanLocked(state *persistedProtection, reason v2.ProtectionBanReason) 
 	markProtectionDirty()
 	if expiredReason(stored, now) {
 		return activeReasonsForIP(state, ip), nil
+	}
+	if reason.GroupID != "" && isWhitelisted(state, ip) {
+		return []v2.ProtectionBanReason{stored}, nil
 	}
 	if err := applyProtectionBans(state); err != nil {
 		return nil, err
@@ -940,6 +949,11 @@ func pruneWhitelistLocked(state *persistedProtection) {
 		if isWhitelisted(state, reason.IP) {
 			clearOffensesForTarget(state, reason.IP)
 			resetProtectionCounters(reason.IP)
+			// Retain group bans so withdrawing a node-local whitelist restores them
+			// without waiting for a server snapshot replay.
+			if reason.GroupID != "" {
+				kept = append(kept, reason)
+			}
 			continue
 		}
 		kept = append(kept, reason)
@@ -981,7 +995,7 @@ func activeReasonsForIP(state *persistedProtection, ip string) []v2.ProtectionBa
 	var out []v2.ProtectionBanReason
 	now := time.Now().UTC()
 	for _, reason := range state.Reasons {
-		if reason.IP == ip && !expiredReason(reason, now) {
+		if reason.IP == ip && !expiredReason(reason, now) && !isWhitelisted(state, reason.IP) {
 			out = append(out, reason)
 		}
 	}
