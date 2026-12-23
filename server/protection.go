@@ -49,6 +49,8 @@ func protectionMethodKind(method string) (string, bool) {
 		return v2.ProtectionKindGroupSnapshot, true
 	case v2.MethodAgentProtectionPreview:
 		return v2.ProtectionKindPreview, true
+	case v2.MethodAgentProtectionSyncIntel:
+		return v2.ProtectionKindSyncIntel, true
 	default:
 		return "", false
 	}
@@ -118,6 +120,16 @@ func processProtectionEvent(conn *ws.SafeConn, method string, params interface{}
 		return enqueueOrReject(conn, p.RequestID, v2.ProtectionKindPreview, func() {
 			reportProtectionResult(conn, withProtectionRequest(firewall.ProtectionPreview(p), p.RequestID, v2.ProtectionKindPreview))
 		})
+	case v2.MethodAgentProtectionSyncIntel:
+		var p v2.ProtectionRequest
+		if err := v2.BindParams(params, &p); err != nil {
+			reportProtectionParamError(conn, params, v2.ProtectionKindSyncIntel, err)
+			return true
+		}
+		go func() {
+			reportProtectionResult(conn, withProtectionRequest(firewall.ProtectionSyncIntel(), p.RequestID, v2.ProtectionKindSyncIntel))
+		}()
+		return true
 	default:
 		return false
 	}

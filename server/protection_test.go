@@ -15,8 +15,8 @@ func TestProtectionCommandsStayOrderedExceptUpgrade(t *testing.T) {
 	if !strings.Contains(text, "enqueueProtectionCommand") {
 		t.Fatal("apply/ban/unban/snapshot must share one command queue")
 	}
-	if strings.Count(text, "go func()") != 1 {
-		t.Fatal("only package install/upgrade may leave the receive loop")
+	if strings.Count(text, "go func()") != 2 {
+		t.Fatal("only package install/upgrade and intel sync may leave the receive loop")
 	}
 	if !strings.Contains(text, "AckProtectionReports(sent)") {
 		t.Fatal("flush must ack only the reports that were sent")

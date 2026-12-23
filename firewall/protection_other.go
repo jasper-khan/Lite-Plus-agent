@@ -65,12 +65,22 @@ func protectionPreviewLocked(p v2.ProtectionPreviewParams) v2.ProtectionResultPa
 
 func persistProtectionBootLocked() error { return nil }
 
-func disableProtectionRuntimeLocked(*persistedProtection) error { return nil }
+func disableProtectionRuntimeLocked(*persistedProtection) error {
+	stopProtectionIntelScheduler()
+	return nil
+}
 
 func protectionTableLive() bool { return false }
 
+func applyProtectionIntelLocked([]string, []string, []string) error { return nil }
+
+func disableProtectionIntelLocked() error { return nil }
+
+func intelTableLive() bool { return false }
+
 func skipProtectionInetTable(table string) bool {
-	return strings.EqualFold(strings.TrimSpace(table), protectionNftTable)
+	t := strings.TrimSpace(table)
+	return strings.EqualFold(t, protectionNftTable) || strings.EqualFold(t, protectionIntelNftTable)
 }
 
 func sampleProtectionCounters() []v2.ProtectionNflogSample {

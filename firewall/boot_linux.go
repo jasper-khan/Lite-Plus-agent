@@ -148,12 +148,14 @@ func firewallBootScript() string {
 	v6 := bootPath(bootIP6tablesFile)
 	hooks := bootPath(bootNftHooksFile)
 	prot := bootPath(protectionBootFile)
+	protIntel := bootPath(protectionIntelBootFile)
 	return `#!/bin/sh
 NFT_FILE="` + nft + `"
 HOOKS_FILE="` + hooks + `"
 V4_FILE="` + v4 + `"
 V6_FILE="` + v6 + `"
 PROT_FILE="` + prot + `"
+PROT_INTEL_FILE="` + protIntel + `"
 CHAIN="` + iptablesChain + `"
 TABLE="` + nftTable + `"
 load_nft() {
@@ -205,8 +207,19 @@ load_prot() {
 	done
 	return 1
 }
+load_prot_intel() {
+	[ -f "$PROT_INTEL_FILE" ] || return 0
+	n=0
+	while [ "$n" -lt 5 ]; do
+		nft -f "$PROT_INTEL_FILE" && return 0
+		n=$((n+1))
+		sleep 1
+	done
+	return 1
+}
 load_nft || exit 1
 load_prot || true
+load_prot_intel || true
 load_ipt iptables "$V4_FILE" iptables-restore || exit 1
 load_ipt ip6tables "$V6_FILE" ip6tables-restore || exit 1
 exit 0
@@ -264,8 +277,10 @@ func clearBootPersist() error {
 	_ = os.Remove(bootPath(bootIP6tablesFile))
 	_ = os.Remove(bootPath(bootScriptFile))
 	_ = os.Remove(bootPath(protectionBootFile))
+	_ = os.Remove(bootPath(protectionIntelBootFile))
 	_ = os.Remove(nftablesDropin)
 	_ = os.Remove(protectionDropin)
+	_ = os.Remove(protectionIntelDropin)
 	if skipBootUnit() {
 		return nil
 	}

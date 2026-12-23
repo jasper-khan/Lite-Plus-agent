@@ -5,6 +5,7 @@ package firewall
 import (
 	"strings"
 	"testing"
+	"time"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
@@ -87,5 +88,43 @@ func mustOccur(t *testing.T, haystack, needle string, want int) {
 	t.Helper()
 	if got := strings.Count(haystack, needle); got != want {
 		t.Fatalf("%q count=%d want=%d\n%s", needle, got, want, haystack)
+	}
+}
+
+func TestProtectionPrefix64AndIntelNftSyntax(t *testing.T) {
+	if !lookPath("nft") {
+		t.Skip("nft not present")
+	}
+	state := &persistedProtection{
+		RuntimeEnabled: true,
+		Config: v2.ProtectionConfig{
+			Enabled:   true,
+			Whitelist: []string{"10.0.0.0/24", "2001:db8:a::/48", "192.0.2.1"},
+		},
+		Reasons: []v2.ProtectionBanReason{{
+			BanID: "b64", EventID: "b64", IP: "2001:db8:1:2::/64",
+			ExpiresAt: v2.ProtectionBanNeverAt.Format(time.RFC3339Nano),
+			Status:    v2.ProtectionBanActive,
+		}},
+	}
+	script := protectionAuditApplyScript(false, false, state)
+	for _, want := range []string{"set ban6_64", "2001:db8:1:2::", "ip saddr 10.0.0.0/24 return", "ip6 saddr 2001:db8:a::/48 return", "ip6 saddr & ffff:ffff:ffff:ffff:: @ban6_64 drop"} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("missing %q in:\n%s", want, script)
+		}
+	}
+	if err := nftSyntaxErr(script); err != nil {
+		t.Fatalf("protection nft -c failed: %v\n%s", err, script)
+	}
+	intelScript := strings.ReplaceAll(
+		protectionIntelApplyScript([]string{"198.51.100.1", "203.0.113.2"}, []string{"2001:db8:2::1"}, state.Config.Whitelist),
+		protectionIntelNftTable,
+		"liteplus_protection_intel_audit",
+	)
+	if err := nftSyntaxErr(intelScript); err != nil {
+		t.Fatalf("intel nft -c failed: %v\n%s", err, intelScript)
+	}
+	if !skipProtectionInetTable(protectionIntelNftTable) {
+		t.Fatal("intel table must be skipped by host firewall hook parser")
 	}
 }

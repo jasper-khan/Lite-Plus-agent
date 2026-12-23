@@ -3,6 +3,7 @@ package firewall
 import (
 	"encoding/json"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -19,8 +20,13 @@ const (
 	protectionNftTable         = "liteplus_protection"
 	protectionSetV4            = "ban4"
 	protectionSetV6            = "ban6"
+	protectionSetV6Prefix64    = "ban6_64"
 	protectionBootFile         = "protection-boot.nft"
 	protectionDropin           = "/etc/nftables.d/lite-plus-protection.nft"
+	protectionIntelNftTable    = "liteplus_protection_intel"
+	protectionIntelBootFile    = "protection-intel-boot.nft"
+	protectionIntelDropin      = "/etc/nftables.d/lite-plus-protection-intel.nft"
+	protectionOffenseLimit     = 16384
 	protectionNflogGroup       = 4242
 	protectionHookPrio         = -200
 	protectionQueueLimit       = 4096
@@ -36,6 +42,11 @@ var (
 	lastProtectionBootFP   string
 )
 
+type protectionOffense struct {
+	Count  int       `json:"count"`
+	LastAt time.Time `json:"last_at"`
+}
+
 type persistedProtection struct {
 	RuntimeEnabled        bool                           `json:"runtime_enabled"`
 	Config                v2.ProtectionConfig            `json:"config"`
@@ -45,6 +56,8 @@ type persistedProtection struct {
 	GroupSeen             map[string]uint64              `json:"group_seen,omitempty"`
 	Revokes               map[string]v2.ProtectionRevoke `json:"revokes,omitempty"`
 	Cursors               map[string]protection.Cursor   `json:"cursors,omitempty"`
+	Offenses              map[string]protectionOffense   `json:"offenses,omitempty"`
+	IntelMeta             *v2.ProtectionIntelStatus      `json:"intel_meta,omitempty"`
 	PendingReports        []v2.ProtectionReportParams    `json:"pending_reports,omitempty"`
 }
 
@@ -60,6 +73,7 @@ func loadProtection() *persistedProtection {
 			GroupSeen:    map[string]uint64{},
 			Revokes:      map[string]v2.ProtectionRevoke{},
 			Cursors:      map[string]protection.Cursor{},
+			Offenses:     map[string]protectionOffense{},
 		}
 	}
 	var state persistedProtection
@@ -69,6 +83,7 @@ func loadProtection() *persistedProtection {
 			GroupSeen:    map[string]uint64{},
 			Revokes:      map[string]v2.ProtectionRevoke{},
 			Cursors:      map[string]protection.Cursor{},
+			Offenses:     map[string]protectionOffense{},
 		}
 	}
 	if state.GroupApplied == nil {
@@ -82,6 +97,9 @@ func loadProtection() *persistedProtection {
 	}
 	if state.Cursors == nil {
 		state.Cursors = map[string]protection.Cursor{}
+	}
+	if state.Offenses == nil {
+		state.Offenses = map[string]protectionOffense{}
 	}
 	return &state
 }
@@ -109,7 +127,9 @@ func saveProtection(state *persistedProtection) error {
 func ProtectionPrecheck() v2.ProtectionResultParams {
 	opMu.Lock()
 	defer opMu.Unlock()
-	return protectionPrecheckLocked()
+	result := protectionPrecheckLocked()
+	result.Intel = currentProtectionIntelStatusLocked(loadProtection())
+	return result
 }
 
 func ProtectionUpgrade(opID string) v2.ProtectionResultParams {
@@ -210,10 +230,12 @@ func ApplyProtectionConfig(cfg v2.ProtectionConfig) v2.ProtectionResultParams {
 	} else {
 		startProtectionLogLocked(state, false)
 	}
+	reconcileProtectionIntelLocked(state)
 	cap := probeProtectionCapabilityLocked()
 	result.Status = v2.ProtectionStatusOK
 	result.RuntimeEnabled = state.RuntimeEnabled
 	result.Capability = &cap
+	result.Intel = currentProtectionIntelStatusLocked(state)
 	result.SourceStats = ProtectionSourceStats()
 	return result
 }
@@ -298,7 +320,7 @@ func ProtectionUnban(p v2.ProtectionUnbanParams) v2.ProtectionResultParams {
 		result.Status = v2.ProtectionStatusOK
 		return result
 	}
-	ip, ok := v2.NormalizeProtectionIP(p.IP)
+	ip, ok := v2.NormalizeProtectionBanTarget(p.IP)
 	if !ok {
 		result.Status = v2.ProtectionStatusError
 		result.Error = "invalid ip"
@@ -360,6 +382,7 @@ func ProtectionUnban(p v2.ProtectionUnbanParams) v2.ProtectionResultParams {
 		state.Config.CounterResetAt[ip] = p.ResetAt
 		rememberResets(map[string]string{ip: p.ResetAt})
 	}
+	clearOffensesForTarget(state, ip)
 	resetProtectionCounters(ip)
 	noteGroupSeen(state, p.GroupID, p.Revision)
 	pruneProtectionStateLocked(state, time.Now().UTC())
@@ -466,10 +489,13 @@ func restoreProtectionLocked(force bool) error {
 		_ = saveProtection(state)
 	}
 	if !state.RuntimeEnabled {
+		stopProtectionIntelScheduler()
 		if lookPath("nft") && protectionTableLive() {
 			if err := disableProtectionRuntimeLocked(state); err != nil {
 				return err
 			}
+		} else if lookPath("nft") && intelTableLive() {
+			_ = disableProtectionIntelLocked()
 		}
 		protectionRuntimeOK = true
 		protectionDirty = false
@@ -480,6 +506,12 @@ func restoreProtectionLocked(force bool) error {
 		return nil
 	}
 	if !force && !protectionDirty && protectionRuntimePresent() {
+		if state.Config.Enabled && intelEnabled(state.Config) {
+			if lookPath("nft") && !intelTableLive() {
+				_ = applyCachedProtectionIntelLocked(state)
+			}
+			reconcileProtectionIntelLocked(state)
+		}
 		startProtectionLogLocked(state, false)
 		return nil
 	}
@@ -492,6 +524,17 @@ func restoreProtectionLocked(force bool) error {
 	if err := syncProtectionBansLocked(state); err != nil {
 		noteProtectionEnableFail()
 		return err
+	}
+	if state.Config.Enabled && intelEnabled(state.Config) {
+		if lookPath("nft") && !intelTableLive() {
+			_ = applyCachedProtectionIntelLocked(state)
+		}
+		reconcileProtectionIntelLocked(state)
+	} else {
+		stopProtectionIntelScheduler()
+		if lookPath("nft") && intelTableLive() {
+			_ = disableProtectionIntelLocked()
+		}
 	}
 	noteProtectionEnableOK()
 	startProtectionLogLocked(state, false)
@@ -541,7 +584,7 @@ func protectionEnableBackoff() bool {
 }
 
 func upsertBanLocked(state *persistedProtection, reason v2.ProtectionBanReason) ([]v2.ProtectionBanReason, error) {
-	ip, ok := v2.NormalizeProtectionIP(reason.IP)
+	ip, ok := v2.NormalizeProtectionBanTarget(reason.IP)
 	if !ok {
 		return nil, errInvalidProtectionIP
 	}
@@ -692,7 +735,97 @@ func pruneProtectionStateLocked(state *persistedProtection, now time.Time) bool 
 			delete(state.Revokes, key)
 		}
 	}
-	return len(state.Config.CounterResetAt) != beforeResets || len(state.Revokes) != beforeRevokes
+	offensesPruned := pruneOffensesLocked(state, now)
+	return len(state.Config.CounterResetAt) != beforeResets || len(state.Revokes) != beforeRevokes || offensesPruned
+}
+
+func backoffWindow(cfg *v2.ProtectionBackoffConfig) time.Duration {
+	hours := v2.DefaultProtectionBackoffWindowHours
+	if cfg != nil && cfg.WindowHours > 0 {
+		hours = cfg.WindowHours
+	}
+	return time.Duration(hours) * time.Hour
+}
+
+func activeOffenseCount(state *persistedProtection, target string, now time.Time) int {
+	if state == nil || len(state.Offenses) == 0 {
+		return 0
+	}
+	rec, ok := state.Offenses[target]
+	if !ok || rec.Count <= 0 || rec.LastAt.IsZero() {
+		return 0
+	}
+	if now.Sub(rec.LastAt) > backoffWindow(state.Config.Backoff) {
+		return 0
+	}
+	return rec.Count
+}
+
+func recordOffenseLocked(state *persistedProtection, target string, now time.Time) {
+	if state == nil || target == "" {
+		return
+	}
+	if state.Offenses == nil {
+		state.Offenses = map[string]protectionOffense{}
+	}
+	count := activeOffenseCount(state, target, now) + 1
+	state.Offenses[target] = protectionOffense{Count: count, LastAt: now.UTC()}
+	pruneOffensesLocked(state, now)
+}
+
+func clearOffensesForTarget(state *persistedProtection, target string) {
+	if state == nil || len(state.Offenses) == 0 || target == "" {
+		return
+	}
+	delete(state.Offenses, target)
+	if strings.Contains(target, "/") {
+		if p, err := netip.ParsePrefix(target); err == nil {
+			p = p.Masked()
+			for key := range state.Offenses {
+				if strings.Contains(key, "/") {
+					continue
+				}
+				if addr, err := netip.ParseAddr(key); err == nil && addr.Is6() && !addr.Is4In6() && p.Contains(addr) {
+					delete(state.Offenses, key)
+				}
+			}
+		}
+		return
+	}
+	if p64, ok := v2.ProtectionBanTargetForIP(target, true); ok && p64 != target {
+		delete(state.Offenses, p64)
+	}
+}
+
+func pruneOffensesLocked(state *persistedProtection, now time.Time) bool {
+	if state == nil || len(state.Offenses) == 0 {
+		return false
+	}
+	win := backoffWindow(state.Config.Backoff)
+	changed := false
+	for key, rec := range state.Offenses {
+		if rec.Count <= 0 || rec.LastAt.IsZero() || now.Sub(rec.LastAt) > win {
+			delete(state.Offenses, key)
+			changed = true
+		}
+	}
+	if len(state.Offenses) > protectionOffenseLimit {
+		type kv struct {
+			key string
+			at  time.Time
+		}
+		items := make([]kv, 0, len(state.Offenses))
+		for key, rec := range state.Offenses {
+			items = append(items, kv{key: key, at: rec.LastAt})
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+		drop := len(items) - protectionOffenseLimit
+		for i := 0; i < drop; i++ {
+			delete(state.Offenses, items[i].key)
+		}
+		changed = true
+	}
+	return changed
 }
 
 func expiredReason(reason v2.ProtectionBanReason, now time.Time) bool {
@@ -832,13 +965,10 @@ func isLocalAutoReason(kind string) bool {
 }
 
 func isWhitelisted(state *persistedProtection, ip string) bool {
-	for _, item := range state.Config.Whitelist {
-		got, ok := v2.NormalizeProtectionIP(item)
-		if ok && got == ip {
-			return true
-		}
+	if state == nil {
+		return false
 	}
-	return false
+	return v2.ProtectionWhitelistMatches(state.Config.Whitelist, ip)
 }
 
 func revokeKey(group, ip string) string {
@@ -898,7 +1028,8 @@ func applyRevokeResets(state *persistedProtection, revoked map[string]v2.Protect
 		next := parseProtectionTime(rev.ResetAt)
 		if prev.IsZero() || next.After(prev) {
 			state.Config.CounterResetAt[ip] = rev.ResetAt
-			resetProtectionCounters(ip)
+			clearOffensesForTarget(state, ip)
+	resetProtectionCounters(ip)
 		}
 	}
 	rememberResets(state.Config.CounterResetAt)

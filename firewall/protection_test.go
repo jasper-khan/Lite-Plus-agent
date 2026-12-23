@@ -1122,6 +1122,76 @@ func TestWatchdogPrunesExpiredProtectionStateToDiskOnce(t *testing.T) {
 	}
 }
 
+func TestProtectionIPv6Prefix64CIDRWhitelistAndBackoff(t *testing.T) {
+	t.Setenv("AGENT_DATA_DIR", t.TempDir())
+	resetProtectionLogTestState()
+	prevSync := protectionBanSyncTest
+	protectionBanSyncTest = func(*persistedProtection) error { return nil }
+	defer func() { protectionBanSyncTest = prevSync }()
+
+	pol := v2.ProtectionPolicy{
+		ID:             "p-ssh",
+		Enabled:        true,
+		Mode:           v2.ProtectionModeEnforce,
+		Protocol:       "tcp",
+		Port:           "22",
+		BanDurationSec: 600,
+	}
+	cfg := v2.ProtectionConfig{
+		Revision:       1,
+		Enabled:        true,
+		RuntimeEnabled: true,
+		IPv6Prefix64:   true,
+		Whitelist:      []string{"2001:db8:9::5", "10.0.0.0/24"},
+		Backoff:        &v2.ProtectionBackoffConfig{Enabled: true, Multiplier: 2, MaxDurationSec: 2400, WindowHours: 24},
+		Policies:       []v2.ProtectionPolicy{pol},
+	}
+	state := loadProtection()
+	state.RuntimeEnabled = true
+	state.Config = cfg
+	if err := saveProtection(state); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Now().UTC()
+	// Whitelisted IPv6 host inside a /64 must NOT ban its /64.
+	maybeBanFromLog(cfg, pol, "2001:db8:9::5", v2.ProtectionReasonSSHAuth, base, base)
+	// Whitelisted CIDR IPv4 must NOT ban.
+	maybeBanFromLog(cfg, pol, "10.0.0.88", v2.ProtectionReasonSSHAuth, base, base)
+	if len(loadProtection().Reasons) != 0 {
+		t.Fatalf("whitelisted hits must not ban: %+v", loadProtection().Reasons)
+	}
+
+	// Repeated hits on non-whitelisted IPv6 collapse to /64 and double duration: 600 -> 1200 -> 2400 -> 2400 (cap).
+	wantSecs := []int{600, 1200, 2400, 2400}
+	for i, wantSec := range wantSecs {
+		ts := base.Add(time.Duration(i*120) * time.Second)
+		maybeBanFromLog(cfg, pol, "2001:db8:1:2::10", v2.ProtectionReasonSSHAuth, ts, ts)
+		st := loadProtection()
+		if len(st.Reasons) != i+1 {
+			t.Fatalf("hit %d: reasons = %d want %d", i, len(st.Reasons), i+1)
+		}
+		got := st.Reasons[i]
+		if got.IP != "2001:db8:1:2::/64" {
+			t.Fatalf("hit %d: target IP = %q want /64", i, got.IP)
+		}
+		exp := parseProtectionTime(got.ExpiresAt)
+		if d := int(exp.Sub(ts).Round(time.Second) / time.Second); d != wantSec {
+			t.Fatalf("hit %d: duration = %ds want %ds", i, d, wantSec)
+		}
+	}
+
+	// Unbanning the /64 removes bans and resets offense counter.
+	res := ProtectionUnban(v2.ProtectionUnbanParams{IP: "2001:db8:1:2::/64", Local: true})
+	if res.Status != v2.ProtectionStatusOK {
+		t.Fatalf("unban /64 failed: %+v", res)
+	}
+	st := loadProtection()
+	if len(st.Reasons) != 0 || len(st.Offenses) != 0 {
+		t.Fatalf("unban /64 must clear reasons and offenses: reasons=%d offenses=%d", len(st.Reasons), len(st.Offenses))
+	}
+}
+
 func extractProtectionFunc(src, signature string) string {
 	start := strings.Index(src, signature)
 	if start < 0 {

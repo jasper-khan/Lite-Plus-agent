@@ -529,7 +529,28 @@ func maybeBanFromLog(cfg v2.ProtectionConfig, policy v2.ProtectionPolicy, ip, re
 	}
 	opMu.Lock()
 	state := loadProtection()
-	eventID := protectionEventID(reasonType, policy.ID, ip, logTime, resetTimeFor(ip), window)
+	// Check raw IP before /64 expansion so a whitelisted IPv6 host never triggers a /64 ban.
+	if isWhitelisted(state, ip) {
+		opMu.Unlock()
+		return
+	}
+	target := ip
+	if state.Config.IPv6Prefix64 {
+		if expanded, ok := v2.ProtectionBanTargetForIP(ip, true); ok {
+			target = expanded
+		}
+	}
+	if isWhitelisted(state, target) {
+		opMu.Unlock()
+		return
+	}
+	resetAt := resetTimeFor(ip)
+	if target != ip {
+		if tr := resetTimeFor(target); tr.After(resetAt) {
+			resetAt = tr
+		}
+	}
+	eventID := protectionEventID(reasonType, policy.ID, target, logTime, resetAt, window)
 	if protectionEventReported(eventID) {
 		opMu.Unlock()
 		return
@@ -537,7 +558,7 @@ func maybeBanFromLog(cfg v2.ProtectionConfig, policy v2.ProtectionPolicy, ip, re
 	reason := v2.ProtectionBanReason{
 		BanID:      eventID,
 		EventID:    eventID,
-		IP:         ip,
+		IP:         target,
 		PolicyID:   policy.ID,
 		ReasonType: reasonType,
 		CreatedAt:  logTime.UTC().Format(time.RFC3339Nano),
@@ -558,8 +579,9 @@ func maybeBanFromLog(cfg v2.ProtectionConfig, policy v2.ProtectionPolicy, ip, re
 		opMu.Unlock()
 		return
 	}
+	baseSec := protectionBanSeconds(*current)
 	reason.GroupID = current.GroupID
-	reason.ExpiresAt = v2.FormatProtectionBanExpiry(now, protectionBanSeconds(*current))
+	reason.ExpiresAt = v2.FormatProtectionBanExpiry(now, baseSec)
 	if current.Mode != v2.ProtectionModeEnforce {
 		rev := state.Config.Revision
 		opMu.Unlock()
@@ -577,6 +599,9 @@ func maybeBanFromLog(cfg v2.ProtectionConfig, policy v2.ProtectionPolicy, ip, re
 		opMu.Unlock()
 		return
 	}
+	priorCount := activeOffenseCount(state, target, now)
+	banSec := v2.ComputeProtectionBackoffSec(baseSec, priorCount, state.Config.Backoff)
+	reason.ExpiresAt = v2.FormatProtectionBanExpiry(now, banSec)
 	applied, err := upsertBanLocked(state, reason)
 	if err != nil {
 		rememberProtectionEvent(eventID)
@@ -590,7 +615,7 @@ func maybeBanFromLog(cfg v2.ProtectionConfig, policy v2.ProtectionPolicy, ip, re
 		})
 		return
 	}
-	if isWhitelisted(state, ip) {
+	if isWhitelisted(state, target) {
 		opMu.Unlock()
 		return
 	}
@@ -598,6 +623,7 @@ func maybeBanFromLog(cfg v2.ProtectionConfig, policy v2.ProtectionPolicy, ip, re
 		opMu.Unlock()
 		return
 	}
+	recordOffenseLocked(state, target, now)
 	queued := enqueueProtectionReport(v2.ProtectionReportParams{
 		Kind:         v2.ProtectionKindReport,
 		Hits:         []v2.ProtectionBanReason{reason},

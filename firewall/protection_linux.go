@@ -349,11 +349,11 @@ func syncProtectionBansLocked(state *persistedProtection) error {
 		if _, ok := desired[ip]; ok {
 			continue
 		}
-		set := protectionSetV4
-		if v2.ProtectionIPFamily(ip) == "v6" {
-			set = protectionSetV6
+		set, elem, ok := protectionNftSetAndElem(ip)
+		if !ok {
+			continue
 		}
-		b.WriteString("delete element inet " + protectionNftTable + " " + set + " { " + ip + " }\n")
+		b.WriteString("delete element inet " + protectionNftTable + " " + set + " { " + elem + " }\n")
 	}
 	for _, ip := range sortedIPs(desired) {
 		sec := protectionNftTimeoutSec(desired[ip])
@@ -364,18 +364,18 @@ func syncProtectionBansLocked(state *persistedProtection) error {
 		if exists && !timeoutNeedsUpdate(liveSec, sec) {
 			continue
 		}
-		set := protectionSetV4
-		if v2.ProtectionIPFamily(ip) == "v6" {
-			set = protectionSetV6
-		}
-		if exists {
-			b.WriteString("delete element inet " + protectionNftTable + " " + set + " { " + ip + " }\n")
-		}
-		if sec < 0 {
-			b.WriteString(fmt.Sprintf("add element inet %s %s { %s }\n", protectionNftTable, set, ip))
+		set, elem, ok := protectionNftSetAndElem(ip)
+		if !ok {
 			continue
 		}
-		b.WriteString(fmt.Sprintf("add element inet %s %s { %s timeout %ds }\n", protectionNftTable, set, ip, sec))
+		if exists {
+			b.WriteString("delete element inet " + protectionNftTable + " " + set + " { " + elem + " }\n")
+		}
+		if sec < 0 {
+			b.WriteString(fmt.Sprintf("add element inet %s %s { %s }\n", protectionNftTable, set, elem))
+			continue
+		}
+		b.WriteString(fmt.Sprintf("add element inet %s %s { %s timeout %ds }\n", protectionNftTable, set, elem, sec))
 	}
 	if b.Len() > 0 {
 		if _, err := runCmdStdin(cmdTimeout, b.String(), "nft", "-f", "-"); err != nil {
@@ -394,16 +394,38 @@ func syncProtectionBansLocked(state *persistedProtection) error {
 	return nil
 }
 
+func protectionNftSetAndElem(target string) (setName, elem string, ok bool) {
+	fam, e, valid := v2.ProtectionBanTargetNft(target)
+	if !valid {
+		return "", "", false
+	}
+	switch fam {
+	case "v4":
+		return protectionSetV4, e, true
+	case "v6":
+		return protectionSetV6, e, true
+	case "v6_64":
+		return protectionSetV6Prefix64, e, true
+	default:
+		return "", "", false
+	}
+}
+
 func liveProtectionSetTimeouts() (map[string]int, bool) {
 	out := map[string]int{}
 	listed := false
-	for _, set := range []string{protectionSetV4, protectionSetV6} {
+	for _, set := range []string{protectionSetV4, protectionSetV6, protectionSetV6Prefix64} {
 		raw, err := runCmd(cmdTimeout, "nft", "list", "set", "inet", protectionNftTable, set)
 		if err != nil {
 			continue
 		}
 		listed = true
 		for ip, sec := range parseNftSetTimeouts(raw) {
+			if set == protectionSetV6Prefix64 {
+				if p, ok := v2.ProtectionBanTargetForIP(ip, true); ok {
+					ip = p
+				}
+			}
 			out[ip] = sec
 		}
 	}
@@ -415,25 +437,25 @@ func addProtectionElement(ip string, timeout time.Duration) error {
 	if sec == 0 {
 		return nil
 	}
-	set := protectionSetV4
-	if v2.ProtectionIPFamily(ip) == "v6" {
-		set = protectionSetV6
+	set, rawElem, ok := protectionNftSetAndElem(ip)
+	if !ok {
+		return errInvalidProtectionIP
 	}
-	elem := fmt.Sprintf("{ %s }", ip)
+	elem := fmt.Sprintf("{ %s }", rawElem)
 	if sec > 0 {
-		elem = fmt.Sprintf("{ %s timeout %ds }", ip, sec)
+		elem = fmt.Sprintf("{ %s timeout %ds }", rawElem, sec)
 	}
-	_, _ = runCmd(cmdTimeout, "nft", "delete", "element", "inet", protectionNftTable, set, "{ "+ip+" }")
+	_, _ = runCmd(cmdTimeout, "nft", "delete", "element", "inet", protectionNftTable, set, "{ "+rawElem+" }")
 	_, err := runCmd(cmdTimeout, "nft", "add", "element", "inet", protectionNftTable, set, elem)
 	return err
 }
 
 func deleteProtectionElement(ip string) error {
-	set := protectionSetV4
-	if v2.ProtectionIPFamily(ip) == "v6" {
-		set = protectionSetV6
+	set, rawElem, ok := protectionNftSetAndElem(ip)
+	if !ok {
+		return errInvalidProtectionIP
 	}
-	_, err := runCmd(cmdTimeout, "nft", "delete", "element", "inet", protectionNftTable, set, "{ "+ip+" }")
+	_, err := runCmd(cmdTimeout, "nft", "delete", "element", "inet", protectionNftTable, set, "{ "+rawElem+" }")
 	return err
 }
 
@@ -449,22 +471,35 @@ func protectionBaseScript(meter, connlimit, nflog bool, state *persistedProtecti
 		policies = state.Config.Policies
 		enabled = state.Config.Enabled
 	}
+	var wl []string
+	if state != nil {
+		wl = state.Config.Whitelist
+	}
+	wl4, wl6, wl4CIDR, wl6CIDR := protectionWhitelistSplit(wl)
 	var b strings.Builder
 	b.WriteString("table inet " + protectionNftTable + " {\n")
 	b.WriteString(protectionSetBlock(protectionSetV4, "ipv4_addr", protectionSetElements(state, "v4")))
 	b.WriteString(protectionSetBlock(protectionSetV6, "ipv6_addr", protectionSetElements(state, "v6")))
-	b.WriteString(protectionWhitelistBlock("wl4", "ipv4_addr", protectionWhitelistIPs(state, "v4")))
-	b.WriteString(protectionWhitelistBlock("wl6", "ipv6_addr", protectionWhitelistIPs(state, "v6")))
+	b.WriteString(protectionSetBlock(protectionSetV6Prefix64, "ipv6_addr", protectionSetElements(state, "v6_64")))
+	b.WriteString(protectionWhitelistBlock("wl4", "ipv4_addr", wl4))
+	b.WriteString(protectionWhitelistBlock("wl6", "ipv6_addr", wl6))
 	b.WriteString("  chain input {\n")
 	b.WriteString(fmt.Sprintf("    type filter hook input priority %d; policy accept;\n", protectionHookPrio))
 	b.WriteString("    iif lo return\n")
 	b.WriteString("    ct state established,related ct direction reply return\n")
 	b.WriteString("    ip saddr @wl4 return\n")
 	b.WriteString("    ip6 saddr @wl6 return\n")
+	for _, cidr := range wl4CIDR {
+		b.WriteString("    ip saddr " + cidr + " return\n")
+	}
+	for _, cidr := range wl6CIDR {
+		b.WriteString("    ip6 saddr " + cidr + " return\n")
+	}
 	_ = nflog
 	if enabled {
 		b.WriteString("    ip saddr @" + protectionSetV4 + " drop\n")
 		b.WriteString("    ip6 saddr @" + protectionSetV6 + " drop\n")
+		b.WriteString("    ip6 saddr & ffff:ffff:ffff:ffff:: @" + protectionSetV6Prefix64 + " drop\n")
 		for _, policy := range policies {
 			if !policy.Enabled || strings.ToLower(policy.Protocol) != "tcp" {
 				continue
@@ -533,7 +568,8 @@ func protectionSetElements(state *persistedProtection, family string) []string {
 	desired := activeIPs(state, time.Now().UTC())
 	var out []string
 	for _, ip := range sortedIPs(desired) {
-		if v2.ProtectionIPFamily(ip) != family {
+		fam, elem, ok := v2.ProtectionBanTargetNft(ip)
+		if !ok || fam != family {
 			continue
 		}
 		sec := protectionNftTimeoutSec(desired[ip])
@@ -541,10 +577,10 @@ func protectionSetElements(state *persistedProtection, family string) []string {
 			continue
 		}
 		if sec < 0 {
-			out = append(out, ip)
+			out = append(out, elem)
 			continue
 		}
-		out = append(out, fmt.Sprintf("%s timeout %ds", ip, sec))
+		out = append(out, fmt.Sprintf("%s timeout %ds", elem, sec))
 	}
 	return out
 }
@@ -586,19 +622,32 @@ func protectionWhitelistBlock(name, typ string, elems []string) string {
 	return b.String()
 }
 
-func protectionWhitelistIPs(state *persistedProtection, family string) []string {
-	if state == nil {
-		return nil
-	}
-	var out []string
-	for _, item := range state.Config.Whitelist {
-		ip, ok := v2.NormalizeProtectionIP(item)
-		if !ok || v2.ProtectionIPFamily(ip) != family {
+func protectionWhitelistSplit(entries []string) (v4IPs, v6IPs, v4CIDRs, v6CIDRs []string) {
+	seen := map[string]struct{}{}
+	for _, raw := range entries {
+		entry, ok := v2.NormalizeProtectionWhitelistEntry(raw)
+		if !ok {
 			continue
 		}
-		out = append(out, ip)
+		if _, dup := seen[entry]; dup {
+			continue
+		}
+		seen[entry] = struct{}{}
+		if strings.Contains(entry, "/") {
+			if strings.Contains(entry, ":") {
+				v6CIDRs = append(v6CIDRs, entry)
+			} else {
+				v4CIDRs = append(v4CIDRs, entry)
+			}
+			continue
+		}
+		if v2.ProtectionIPFamily(entry) == "v6" {
+			v6IPs = append(v6IPs, entry)
+		} else {
+			v4IPs = append(v4IPs, entry)
+		}
 	}
-	return out
+	return v4IPs, v6IPs, v4CIDRs, v6CIDRs
 }
 
 func protectionDestMatch(bind string) (v4, v6 string) {
@@ -644,9 +693,11 @@ func protectionReloadSafe() bool {
 }
 
 func disableProtectionRuntimeLocked(_ *persistedProtection) error {
+	stopProtectionIntelScheduler()
 	if lookPath("nft") && protectionTableLive() {
 		_ = removeProtectionTable()
 	}
+	_ = disableProtectionIntelLocked()
 	lastProtectionBootFP = ""
 	return persistProtectionBootLocked()
 }
@@ -800,7 +851,8 @@ func readFileTail(path string, max int64) ([]byte, error) {
 }
 
 func skipProtectionInetTable(table string) bool {
-	return strings.EqualFold(strings.TrimSpace(table), protectionNftTable)
+	t := strings.TrimSpace(table)
+	return strings.EqualFold(t, protectionNftTable) || strings.EqualFold(t, protectionIntelNftTable)
 }
 
 func sampleProtectionCounters() []v2.ProtectionNflogSample {
