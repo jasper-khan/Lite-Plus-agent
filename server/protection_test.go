@@ -4,6 +4,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
 
 func TestProtectionCommandsStayOrderedExceptUpgrade(t *testing.T) {
@@ -29,5 +31,42 @@ func TestProtectionCommandsStayOrderedExceptUpgrade(t *testing.T) {
 	}
 	if !strings.Contains(text, "reportProtectionParamError") {
 		t.Fatal("invalid protection params must still return a result")
+	}
+}
+
+func TestProcessV2EventDispatchesSyncIntelAndForgetsUnknown(t *testing.T) {
+	if _, ok := protectionMethodKind(v2.MethodAgentProtectionSyncIntel); !ok {
+		t.Fatal("protectionMethodKind must recognize syncIntel")
+	}
+	wsRaw, err := os.ReadFile("websocket.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsText := string(wsRaw)
+	for _, ident := range []string{
+		"v2.MethodAgentProtectionPrecheck",
+		"v2.MethodAgentProtectionUpgrade",
+		"v2.MethodAgentProtectionApplyConfig",
+		"v2.MethodAgentProtectionBan",
+		"v2.MethodAgentProtectionUnban",
+		"v2.MethodAgentProtectionGroupSnapshot",
+		"v2.MethodAgentProtectionPreview",
+		"v2.MethodAgentProtectionSyncIntel",
+	} {
+		if !strings.Contains(wsText, ident) {
+			t.Fatalf("websocket.go missing dispatch for %s", ident)
+		}
+	}
+	if !processV2Event(nil, v2.MethodAgentProtectionSyncIntel, "bad-params", "") {
+		t.Fatal("direct syncIntel must be dispatched to processProtectionEvent")
+	}
+	if !processV2Event(nil, v2.MethodAgentProtectionSyncIntel, "bad-params", "evt-sync-1") {
+		t.Fatal("pull syncIntel must be dispatched to processProtectionEvent")
+	}
+	if processV2Event(nil, "agent.protection.nonexistent", nil, "evt-unknown-1") {
+		t.Fatal("unknown method first call must return false")
+	}
+	if processV2Event(nil, "agent.protection.nonexistent", nil, "evt-unknown-1") {
+		t.Fatal("unknown method retry must not be falsely ACKed by dedup cache")
 	}
 }

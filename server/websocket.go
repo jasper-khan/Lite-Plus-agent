@@ -466,12 +466,13 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 		return false
 	case v2.MethodAgentFirewallSnapshot, v2.MethodAgentFirewallApply, v2.MethodAgentFirewallAdopt, v2.MethodAgentFirewallInstall:
 		return processFirewallEvent(conn, method, params)
-	case v2.MethodAgentProtectionPrecheck, v2.MethodAgentProtectionUpgrade, v2.MethodAgentProtectionApplyConfig, v2.MethodAgentProtectionBan, v2.MethodAgentProtectionUnban, v2.MethodAgentProtectionGroupSnapshot, v2.MethodAgentProtectionPreview:
+	case v2.MethodAgentProtectionPrecheck, v2.MethodAgentProtectionUpgrade, v2.MethodAgentProtectionApplyConfig, v2.MethodAgentProtectionBan, v2.MethodAgentProtectionUnban, v2.MethodAgentProtectionGroupSnapshot, v2.MethodAgentProtectionPreview, v2.MethodAgentProtectionSyncIntel:
 		return processProtectionEvent(conn, method, params)
 	case v2.MethodAgentMessage, v2.MethodAgentEvent:
 		log.Printf("received v2 %s: %+v", method, params)
 		return true
 	default:
+		forgetV2Event(eventID)
 		log.Printf("unknown v2 event method %s", method)
 	}
 	return false

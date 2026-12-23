@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nuomiiiii/lite-agent/protection"
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
 
@@ -1189,6 +1190,81 @@ func TestProtectionIPv6Prefix64CIDRWhitelistAndBackoff(t *testing.T) {
 	st := loadProtection()
 	if len(st.Reasons) != 0 || len(st.Offenses) != 0 {
 		t.Fatalf("unban /64 must clear reasons and offenses: reasons=%d offenses=%d", len(st.Reasons), len(st.Offenses))
+	}
+}
+
+func TestProtectionIPv6Prefix64UnbanResetsLogCounters(t *testing.T) {
+	t.Setenv("AGENT_DATA_DIR", t.TempDir())
+	resetProtectionLogTestState()
+	prevSync := protectionBanSyncTest
+	protectionBanSyncTest = func(*persistedProtection) error { return nil }
+	defer func() { protectionBanSyncTest = prevSync }()
+
+	pol := v2.ProtectionPolicy{
+		ID:               "ssh",
+		Enabled:          true,
+		Mode:             v2.ProtectionModeEnforce,
+		Protocol:         "tcp",
+		Port:             "22",
+		BanDurationSec:   600,
+		RequestWindowSec: 60,
+		RequestThreshold: 3,
+	}
+	src := v2.ProtectionLogSource{
+		ID:           "s-ssh",
+		Format:       v2.ProtectionLogSSHD,
+		Path:         v2.ProtectionJournalSSHD,
+		BindProtocol: "tcp",
+		BindPort:     "22",
+	}
+	cfg := v2.ProtectionConfig{
+		Revision:       1,
+		Enabled:        true,
+		RuntimeEnabled: true,
+		IPv6Prefix64:   true,
+		Sources:        []v2.ProtectionLogSource{src},
+		Policies:       []v2.ProtectionPolicy{pol},
+	}
+	state := loadProtection()
+	state.RuntimeEnabled = true
+	state.Config = cfg
+	if err := saveProtection(state); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Now().UTC().Add(-10 * time.Second)
+	for i := 0; i < 3; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		applyLogPolicy(cfg, pol, src, protection.Record{Time: ts, IP: "2001:db8:1:2::5"}, "2001:db8:1:2::5", ts)
+	}
+	if got := len(loadProtection().Reasons); got != 1 {
+		t.Fatalf("after 3 hits want 1 ban, got %d", got)
+	}
+	resetAt := base.Add(3 * time.Second)
+	res := ProtectionUnban(v2.ProtectionUnbanParams{
+		IP:      "2001:db8:1:2::/64",
+		Local:   true,
+		ResetAt: resetAt.Format(time.RFC3339Nano),
+	})
+	if res.Status != v2.ProtectionStatusOK {
+		t.Fatalf("unban /64 failed: %+v", res)
+	}
+	if got := len(loadProtection().Reasons); got != 0 {
+		t.Fatalf("after unban want 0 bans, got %d", got)
+	}
+	// 1 more hit after /64 unban must stay below threshold 3.
+	t4 := base.Add(4 * time.Second)
+	applyLogPolicy(cfg, pol, src, protection.Record{Time: t4, IP: "2001:db8:1:2::5"}, "2001:db8:1:2::5", t4)
+	if got := len(loadProtection().Reasons); got != 0 {
+		t.Fatalf("1 hit after /64 unban must not re-ban, got %d reasons", got)
+	}
+	// 2 more hits reach threshold 3 and ban again.
+	for _, off := range []int{5, 6} {
+		ts := base.Add(time.Duration(off) * time.Second)
+		applyLogPolicy(cfg, pol, src, protection.Record{Time: ts, IP: "2001:db8:1:2::5"}, "2001:db8:1:2::5", ts)
+	}
+	if got := len(loadProtection().Reasons); got != 1 {
+		t.Fatalf("3 hits after /64 unban must re-ban, got %d reasons", got)
 	}
 }
 

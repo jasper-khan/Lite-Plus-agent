@@ -61,6 +61,19 @@ func (c *Counter) ResetPrefix(prefix string) {
 	c.mu.Unlock()
 }
 
+func (c *Counter) ResetFunc(match func(key string) bool) {
+	if match == nil {
+		return
+	}
+	c.mu.Lock()
+	for key := range c.windows {
+		if match(key) {
+			delete(c.windows, key)
+		}
+	}
+	c.mu.Unlock()
+}
+
 func (c *Counter) evictLocked(now time.Time, window time.Duration) {
 	for key, cur := range c.windows {
 		if !now.Before(cur.start.Add(window)) {

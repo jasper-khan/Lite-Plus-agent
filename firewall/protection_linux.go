@@ -697,7 +697,9 @@ func disableProtectionRuntimeLocked(_ *persistedProtection) error {
 	if lookPath("nft") && protectionTableLive() {
 		_ = removeProtectionTable()
 	}
-	_ = disableProtectionIntelLocked()
+	if err := disableProtectionIntelLocked(); err != nil {
+		return err
+	}
 	lastProtectionBootFP = ""
 	return persistProtectionBootLocked()
 }

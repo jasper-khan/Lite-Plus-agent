@@ -98,9 +98,14 @@ func applyProtectionIntelLocked(ipv4, ipv6, whitelist []string) error {
 
 func disableProtectionIntelLocked() error {
 	if lookPath("nft") && intelTableLive() {
-		_, _ = runCmd(cmdTimeout, "nft", "delete", "table", "inet", protectionIntelNftTable)
+		if _, err := runCmd(cmdTimeout, "nft", "delete", "table", "inet", protectionIntelNftTable); err != nil {
+			if intelTableLive() {
+				return fmt.Errorf("删除情报防护表失败: %v", err)
+			}
+		}
 	}
 	_ = os.Remove(bootPath(protectionIntelBootFile))
 	_ = os.Remove(protectionIntelDropin)
+	clearIntelAppliedMetaLocked()
 	return nil
 }

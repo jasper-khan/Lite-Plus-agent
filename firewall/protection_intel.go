@@ -45,6 +45,53 @@ type persistedIntelMeta struct {
 	Status    v2.ProtectionIntelStatus `json:"status"`
 	SourceURL string                   `json:"source_url,omitempty"`
 	CommitURL string                   `json:"commit_url,omitempty"`
+	AppliedFP string                   `json:"applied_fp,omitempty"`
+}
+
+func intelFeedSHA256(ipv4, ipv6 []string) string {
+	h := sha256.New()
+	for _, ip := range ipv4 {
+		h.Write([]byte(ip))
+		h.Write([]byte{'\n'})
+	}
+	for _, ip := range ipv6 {
+		h.Write([]byte(ip))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func intelAppliedFP(snapshotSHA256 string, whitelist []string) string {
+	seen := map[string]struct{}{}
+	entries := make([]string, 0, len(whitelist))
+	for _, raw := range whitelist {
+		if entry, ok := v2.NormalizeProtectionWhitelistEntry(raw); ok {
+			if _, dup := seen[entry]; !dup {
+				seen[entry] = struct{}{}
+				entries = append(entries, entry)
+			}
+		}
+	}
+	sort.Strings(entries)
+	h := sha256.New()
+	h.Write([]byte(snapshotSHA256))
+	h.Write([]byte{0})
+	for _, entry := range entries {
+		h.Write([]byte(entry))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func clearIntelAppliedMetaLocked() {
+	if _, err := os.Stat(protectionIntelMetaPath()); err != nil {
+		return
+	}
+	meta := loadIntelMeta()
+	meta.AppliedFP = ""
+	meta.Status.Enabled = false
+	meta.Status.Active = false
+	_ = saveIntelMeta(meta)
 }
 
 func protectionIntelListPath() string {
@@ -130,10 +177,10 @@ func currentProtectionIntelStatusLocked(state *persistedProtection) *v2.Protecti
 	meta := loadIntelMeta()
 	st := meta.Status
 	st.Enabled = state != nil && state.Config.Enabled && intelEnabled(state.Config)
-	if !st.Enabled || state == nil || !state.RuntimeEnabled {
+	if runtime.GOOS == "linux" && lookPath("nft") {
+		st.Active = intelTableLive()
+	} else if !st.Enabled || state == nil || !state.RuntimeEnabled {
 		st.Active = false
-	} else if runtime.GOOS == "linux" && lookPath("nft") {
-		st.Active = st.Active && intelTableLive()
 	}
 	return &st
 }
@@ -153,6 +200,10 @@ func applyCachedProtectionIntelLocked(state *persistedProtection) error {
 		return err
 	}
 	meta := loadIntelMeta()
+	if meta.Status.SHA256 == "" {
+		meta.Status.SHA256 = intelFeedSHA256(ipv4, ipv6)
+	}
+	meta.AppliedFP = intelAppliedFP(meta.Status.SHA256, state.Config.Whitelist)
 	meta.Status.Enabled = true
 	meta.Status.Active = true
 	meta.Status.IPv4Count = len(ipv4)
@@ -172,20 +223,7 @@ func stopProtectionIntelScheduler() {
 	intelSchedMu.Unlock()
 }
 
-func reconcileProtectionIntelLocked(state *persistedProtection) {
-	if state == nil || !state.RuntimeEnabled || !state.Config.Enabled || !intelEnabled(state.Config) {
-		stopProtectionIntelScheduler()
-		_ = disableProtectionIntelLocked()
-		return
-	}
-	if runtime.GOOS != "linux" {
-		stopProtectionIntelScheduler()
-		return
-	}
-	srcURL, commitURL, interval, _ := effectiveIntelConfig(state.Config.Intel)
-	if err := applyCachedProtectionIntelLocked(state); err != nil && !os.IsNotExist(err) {
-		logProtection("intel cached apply: %v", err)
-	}
+func ensureProtectionIntelScheduler(srcURL, commitURL string, interval time.Duration) {
 	key := srcURL + "\x00" + commitURL + "\x00" + interval.String()
 	intelSchedMu.Lock()
 	if intelSchedStop != nil && intelSchedKey == key {
@@ -201,6 +239,28 @@ func reconcileProtectionIntelLocked(state *persistedProtection) {
 	intelSchedMu.Unlock()
 
 	go runProtectionIntelScheduler(stop, srcURL, commitURL, interval)
+}
+
+func reconcileProtectionIntelLocked(state *persistedProtection, forceApply bool) error {
+	if state == nil || !state.RuntimeEnabled || !state.Config.Enabled || !intelEnabled(state.Config) {
+		stopProtectionIntelScheduler()
+		return disableProtectionIntelLocked()
+	}
+	if runtime.GOOS != "linux" {
+		stopProtectionIntelScheduler()
+		return nil
+	}
+	srcURL, commitURL, interval, _ := effectiveIntelConfig(state.Config.Intel)
+	meta := loadIntelMeta()
+	wantFP := intelAppliedFP(meta.Status.SHA256, state.Config.Whitelist)
+	needApply := forceApply || (lookPath("nft") && !intelTableLive()) || (meta.AppliedFP != "" && meta.AppliedFP != wantFP)
+	if needApply {
+		if err := applyCachedProtectionIntelLocked(state); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	ensureProtectionIntelScheduler(srcURL, commitURL, interval)
+	return nil
 }
 
 func runProtectionIntelScheduler(stop <-chan struct{}, srcURL, commitURL string, interval time.Duration) {
@@ -263,34 +323,7 @@ func ProtectionSyncIntel() v2.ProtectionResultParams {
 
 	srcURL, commitURL, _, minEntries := effectiveIntelConfig(&intelCfg)
 	now := time.Now().UTC()
-	fetched, err := fetchProtectionIntel(srcURL, commitURL, minEntries)
-	meta := loadIntelMeta()
-	meta.Status.Enabled = true
-	meta.Status.LastAttemptAt = now.Format(time.RFC3339Nano)
-	if err != nil {
-		meta.Status.LastError = truncateIntelErr(err.Error(), 320)
-		_ = saveIntelMeta(meta)
-		st := meta.Status
-		enqueueProtectionReport(v2.ProtectionReportParams{
-			Kind:      v2.ProtectionKindReport,
-			Intel:     &st,
-			ConfigRev: rev,
-		})
-		result.Status = v2.ProtectionStatusError
-		result.Error = meta.Status.LastError
-		result.Intel = &st
-		return result
-	}
-
-	if err := saveProtectionIntelSnapshot(fetched.ipv4, fetched.ipv6); err != nil {
-		meta.Status.LastError = truncateIntelErr("保存情报快照失败: "+err.Error(), 320)
-		_ = saveIntelMeta(meta)
-		st := meta.Status
-		result.Status = v2.ProtectionStatusError
-		result.Error = meta.Status.LastError
-		result.Intel = &st
-		return result
-	}
+	fetched, fetchErr := fetchProtectionIntel(srcURL, commitURL, minEntries)
 
 	opMu.Lock()
 	state = loadProtection()
@@ -302,16 +335,56 @@ func ProtectionSyncIntel() v2.ProtectionResultParams {
 		result.Intel = st
 		return result
 	}
-	if err := applyProtectionIntelLocked(fetched.ipv4, fetched.ipv6, state.Config.Whitelist); err != nil {
-		meta.Status.LastError = truncateIntelErr(err.Error(), 320)
+	curSrcURL, curCommitURL, _, _ := effectiveIntelConfig(state.Config.Intel)
+	if state.Config.Revision != rev || curSrcURL != srcURL || curCommitURL != commitURL {
+		st := currentProtectionIntelStatusLocked(state)
+		opMu.Unlock()
+		result.Status = v2.ProtectionStatusError
+		result.Error = "同步期间威胁情报配置已变更，已忽略旧源结果"
+		result.Intel = st
+		return result
+	}
+
+	meta := loadIntelMeta()
+	meta.Status.Enabled = true
+	meta.Status.LastAttemptAt = now.Format(time.RFC3339Nano)
+	if fetchErr != nil {
+		meta.Status.LastError = truncateIntelErr(fetchErr.Error(), 320)
 		_ = saveIntelMeta(meta)
 		st := meta.Status
+		cfgRev := state.Config.Revision
 		opMu.Unlock()
 		enqueueProtectionReport(v2.ProtectionReportParams{
 			Kind:      v2.ProtectionKindReport,
 			Intel:     &st,
-			ConfigRev: state.Config.Revision,
+			ConfigRev: cfgRev,
 		})
+		result.Status = v2.ProtectionStatusError
+		result.Error = meta.Status.LastError
+		result.Intel = &st
+		return result
+	}
+	if err := applyProtectionIntelLocked(fetched.ipv4, fetched.ipv6, state.Config.Whitelist); err != nil {
+		meta.Status.LastError = truncateIntelErr(err.Error(), 320)
+		_ = saveIntelMeta(meta)
+		st := meta.Status
+		cfgRev := state.Config.Revision
+		opMu.Unlock()
+		enqueueProtectionReport(v2.ProtectionReportParams{
+			Kind:      v2.ProtectionKindReport,
+			Intel:     &st,
+			ConfigRev: cfgRev,
+		})
+		result.Status = v2.ProtectionStatusError
+		result.Error = meta.Status.LastError
+		result.Intel = &st
+		return result
+	}
+	if err := saveProtectionIntelSnapshot(fetched.ipv4, fetched.ipv6); err != nil {
+		meta.Status.LastError = truncateIntelErr("保存情报快照失败: "+err.Error(), 320)
+		_ = saveIntelMeta(meta)
+		st := meta.Status
+		opMu.Unlock()
 		result.Status = v2.ProtectionStatusError
 		result.Error = meta.Status.LastError
 		result.Intel = &st
@@ -319,6 +392,7 @@ func ProtectionSyncIntel() v2.ProtectionResultParams {
 	}
 	meta.SourceURL = srcURL
 	meta.CommitURL = commitURL
+	meta.AppliedFP = intelAppliedFP(fetched.sha256, state.Config.Whitelist)
 	meta.Status = v2.ProtectionIntelStatus{
 		Enabled:       true,
 		Active:        true,
@@ -375,20 +449,11 @@ func fetchProtectionIntel(sourceURL, commitURL string, minEntries int) (fetchedI
 	if err != nil {
 		return fetchedIntel{}, err
 	}
-	h := sha256.New()
-	for _, ip := range ipv4 {
-		h.Write([]byte(ip))
-		h.Write([]byte{'\n'})
-	}
-	for _, ip := range ipv6 {
-		h.Write([]byte(ip))
-		h.Write([]byte{'\n'})
-	}
 	return fetchedIntel{
 		ipv4:   ipv4,
 		ipv6:   ipv6,
 		commit: commit,
-		sha256: hex.EncodeToString(h.Sum(nil)),
+		sha256: intelFeedSHA256(ipv4, ipv6),
 	}, nil
 }
 

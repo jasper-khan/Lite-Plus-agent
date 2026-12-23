@@ -2,6 +2,7 @@ package firewall
 
 import (
 	"log"
+	"net/netip"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -147,12 +148,37 @@ func rememberResetsLocked(raw map[string]string) {
 func resetTimeFor(ip string) time.Time {
 	logMu.Lock()
 	defer logMu.Unlock()
-	return liveResets[ip]
+	ts := liveResets[ip]
+	if !strings.Contains(ip, "/") {
+		if p64, ok := v2.ProtectionBanTargetForIP(ip, true); ok && p64 != ip {
+			if tr := liveResets[p64]; tr.After(ts) {
+				ts = tr
+			}
+		}
+	}
+	return ts
 }
 
-func resetProtectionCounters(ip string) {
-	rateCounter.ResetPrefix(ip + "|")
-	pathCounter.ResetPrefix(ip + "|")
+func resetProtectionCounters(target string) {
+	rateCounter.ResetPrefix(target + "|")
+	pathCounter.ResetPrefix(target + "|")
+	if strings.Contains(target, "/") {
+		prefix, err := netip.ParsePrefix(target)
+		if err != nil {
+			return
+		}
+		prefix = prefix.Masked()
+		match := func(key string) bool {
+			host, _, ok := strings.Cut(key, "|")
+			if !ok {
+				return false
+			}
+			addr, err := netip.ParseAddr(host)
+			return err == nil && prefix.Contains(addr)
+		}
+		rateCounter.ResetFunc(match)
+		pathCounter.ResetFunc(match)
+	}
 }
 
 type protectionLogReader interface {

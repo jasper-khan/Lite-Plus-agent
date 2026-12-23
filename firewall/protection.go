@@ -179,6 +179,7 @@ func ApplyProtectionConfig(cfg v2.ProtectionConfig) v2.ProtectionResultParams {
 		cfg.RuntimeEnabled = false
 	}
 	alreadyApplied := shouldSkipProtectionApply(state, cfg)
+	wlChanged := !stringSlicesEqual(state.Config.Whitelist, cfg.Whitelist)
 	now := time.Now().UTC()
 	resets := state.Config.CounterResetAt
 	state.Config = cfg
@@ -210,6 +211,17 @@ func ApplyProtectionConfig(cfg v2.ProtectionConfig) v2.ProtectionResultParams {
 		} else if err := disableProtectionRuntimeLocked(state); err != nil {
 			result.Status = v2.ProtectionStatusError
 			result.Error = err.Error()
+			result.RuntimeEnabled = state.RuntimeEnabled
+			result.Capability = ptrCap(probeProtectionCapabilityLocked())
+			result.Intel = currentProtectionIntelStatusLocked(state)
+			return result
+		}
+		if err := reconcileProtectionIntelLocked(state, wlChanged); err != nil {
+			result.Status = v2.ProtectionStatusError
+			result.Error = err.Error()
+			result.RuntimeEnabled = state.RuntimeEnabled
+			result.Capability = ptrCap(probeProtectionCapabilityLocked())
+			result.Intel = currentProtectionIntelStatusLocked(state)
 			return result
 		}
 		state.ConfigAppliedRevision = cfg.Revision
@@ -228,9 +240,16 @@ func ApplyProtectionConfig(cfg v2.ProtectionConfig) v2.ProtectionResultParams {
 		}
 		startProtectionLogLocked(state, true)
 	} else {
+		if err := reconcileProtectionIntelLocked(state, wlChanged); err != nil {
+			result.Status = v2.ProtectionStatusError
+			result.Error = err.Error()
+			result.RuntimeEnabled = state.RuntimeEnabled
+			result.Capability = ptrCap(probeProtectionCapabilityLocked())
+			result.Intel = currentProtectionIntelStatusLocked(state)
+			return result
+		}
 		startProtectionLogLocked(state, false)
 	}
-	reconcileProtectionIntelLocked(state)
 	cap := probeProtectionCapabilityLocked()
 	result.Status = v2.ProtectionStatusOK
 	result.RuntimeEnabled = state.RuntimeEnabled
@@ -495,7 +514,9 @@ func restoreProtectionLocked(force bool) error {
 				return err
 			}
 		} else if lookPath("nft") && intelTableLive() {
-			_ = disableProtectionIntelLocked()
+			if err := disableProtectionIntelLocked(); err != nil {
+				return err
+			}
 		}
 		protectionRuntimeOK = true
 		protectionDirty = false
@@ -507,10 +528,9 @@ func restoreProtectionLocked(force bool) error {
 	}
 	if !force && !protectionDirty && protectionRuntimePresent() {
 		if state.Config.Enabled && intelEnabled(state.Config) {
-			if lookPath("nft") && !intelTableLive() {
-				_ = applyCachedProtectionIntelLocked(state)
+			if err := reconcileProtectionIntelLocked(state, false); err != nil {
+				logProtection("intel restore: %v", err)
 			}
-			reconcileProtectionIntelLocked(state)
 		}
 		startProtectionLogLocked(state, false)
 		return nil
@@ -526,14 +546,15 @@ func restoreProtectionLocked(force bool) error {
 		return err
 	}
 	if state.Config.Enabled && intelEnabled(state.Config) {
-		if lookPath("nft") && !intelTableLive() {
-			_ = applyCachedProtectionIntelLocked(state)
+		if err := reconcileProtectionIntelLocked(state, force); err != nil {
+			logProtection("intel restore: %v", err)
 		}
-		reconcileProtectionIntelLocked(state)
 	} else {
 		stopProtectionIntelScheduler()
 		if lookPath("nft") && intelTableLive() {
-			_ = disableProtectionIntelLocked()
+			if err := disableProtectionIntelLocked(); err != nil {
+				logProtection("intel disable: %v", err)
+			}
 		}
 	}
 	noteProtectionEnableOK()
@@ -917,11 +938,29 @@ func pruneWhitelistLocked(state *persistedProtection) {
 	kept := state.Reasons[:0]
 	for _, reason := range state.Reasons {
 		if isWhitelisted(state, reason.IP) {
+			clearOffensesForTarget(state, reason.IP)
+			resetProtectionCounters(reason.IP)
 			continue
 		}
 		kept = append(kept, reason)
 	}
 	state.Reasons = kept
+	for _, entry := range state.Config.Whitelist {
+		clearOffensesForTarget(state, entry)
+		resetProtectionCounters(entry)
+	}
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeCounterResets(prev, next map[string]string) map[string]string {
