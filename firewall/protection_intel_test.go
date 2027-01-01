@@ -1,12 +1,16 @@
 package firewall
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,9 +138,6 @@ func TestFetchProtectionIntelResolvesCommitAndKeepsPriorSnapshotOnError(t *testi
 
 func setupFakeNft(t *testing.T) (dir string, setLive func(bool), setDeleteFail func(bool), setListTimeout func(bool), readCounts func() (checks, commits, deletes int), readLastScript func() string) {
 	t.Helper()
-	if !privileged() {
-		t.Skip("fake nft tests require privileged() == true")
-	}
 	dir = t.TempDir()
 	binDir := filepath.Join(dir, "bin")
 	dropinDir := filepath.Join(dir, "nftables.d")
@@ -146,6 +147,8 @@ func setupFakeNft(t *testing.T) (dir string, setLive func(bool), setDeleteFail f
 	if err := os.MkdirAll(dropinDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	origPrivCheck := privilegedCheck
+	privilegedCheck = func() bool { return true }
 	origDropinDir := nftablesDropinDir
 	origProtDropin := protectionDropin
 	origIntelDropin := protectionIntelDropin
@@ -161,7 +164,8 @@ func setupFakeNft(t *testing.T) (dir string, setLive func(bool), setDeleteFail f
 	deleteLog := filepath.Join(dir, "deletes.log")
 	lastScript := filepath.Join(dir, "last_script.nft")
 
-	script := fmt.Sprintf(`#!/bin/sh
+	if runtime.GOOS == "linux" {
+		script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--version" ]; then
   echo "nftables v1.0.6 (fake)"
   exit 0
@@ -215,19 +219,21 @@ if [ "$1" = "-f" ] && [ "$2" = "-" ]; then
 fi
 exit 0
 `,
-		protectionIntelNftTable, listTimeoutFile, liveFile, protectionIntelNftTable,
-		protectionNftTable, protectionNftTable,
-		protectionIntelNftTable, deleteLog, delFailFile, liveFile,
-		protectionIntelNftTable, checkLog,
-		protectionIntelNftTable, commitLog, lastScript, liveFile,
-	)
-	nftPath := filepath.Join(binDir, "nft")
-	if err := os.WriteFile(nftPath, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+			protectionIntelNftTable, listTimeoutFile, liveFile, protectionIntelNftTable,
+			protectionNftTable, protectionNftTable,
+			protectionIntelNftTable, deleteLog, delFailFile, liveFile,
+			protectionIntelNftTable, checkLog,
+			protectionIntelNftTable, commitLog, lastScript, liveFile,
+		)
+		nftPath := filepath.Join(binDir, "nft")
+		if err := os.WriteFile(nftPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Cleanup(func() {
 		stopProtectionIntelScheduler()
+		privilegedCheck = origPrivCheck
 		nftablesDropinDir = origDropinDir
 		protectionDropin = origProtDropin
 		protectionIntelDropin = origIntelDropin
@@ -555,6 +561,216 @@ func TestDisableIntelWhenListTimesOutDeletesAndWatchdogRetries(t *testing.T) {
 		}
 		if _, _, deletes := readCounts(); deletes != 2 {
 			t.Fatalf("expected exactly 2 delete calls (1 failed + 1 cleanup), got %d", deletes)
+		}
+	})
+}
+
+func TestDisableIntelDropinRemoveErrorRetriesInWatchdog(t *testing.T) {
+	t.Setenv("AGENT_DATA_DIR", t.TempDir())
+	_, setLive, _, _, readCounts, _ := setupFakeNft(t)
+
+	v4 := []string{"192.0.2.7"}
+	if err := saveProtectionIntelSnapshot(v4, nil); err != nil {
+		t.Fatal(err)
+	}
+	state := loadProtection()
+	state.RuntimeEnabled = true
+	state.Config = v2.ProtectionConfig{
+		Revision:       1,
+		Enabled:        true,
+		RuntimeEnabled: true,
+		Intel:          &v2.ProtectionIntelConfig{Enabled: true, SourceURL: "https://example.com/feed", SyncIntervalHours: 6},
+	}
+	state.ConfigAppliedRevision = 1
+	if err := saveProtection(state); err != nil {
+		t.Fatal(err)
+	}
+	setLive(true)
+	// Non-empty directory blocks os.Remove even when running as root.
+	keepDir := filepath.Join(protectionIntelDropin, "keep")
+	if err := os.MkdirAll(keepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res := ApplyProtectionConfig(v2.ProtectionConfig{
+		Revision:       2,
+		Enabled:        true,
+		RuntimeEnabled: true,
+		Intel:          &v2.ProtectionIntelConfig{Enabled: false, SourceURL: "https://example.com/feed", SyncIntervalHours: 6},
+	})
+	if res.Status != v2.ProtectionStatusError {
+		t.Fatalf("expected error when dropin removal fails, got %+v", res)
+	}
+	if got := loadProtection().ConfigAppliedRevision; got != 1 {
+		t.Fatalf("ConfigAppliedRevision = %d, want 1", got)
+	}
+	if !intelCleanupPendingLocked(loadProtection()) {
+		t.Fatal("intelCleanupPendingLocked must remain true while dropin persists")
+	}
+
+	// Simulate permissions restored and stale dropin reloaded into nft.
+	if err := os.Remove(keepDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(protectionIntelDropin); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(protectionIntelDropin, []byte("ip saddr @intel4 drop\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setLive(true)
+	protectionDirty = false
+	if err := ensureStacks(); err != nil {
+		t.Fatalf("watchdog cleanup tick: %v", err)
+	}
+	if _, err := os.Stat(protectionIntelDropin); !os.IsNotExist(err) {
+		t.Fatalf("expected dropin removed after watchdog cleanup, err=%v", err)
+	}
+	if intelTableLive() || intelNeedsCleanup {
+		t.Fatalf("expected reloaded table removed and pending cleared: live=%v pending=%v", intelTableLive(), intelNeedsCleanup)
+	}
+	for i := 0; i < 2; i++ {
+		if err := ensureStacks(); err != nil {
+			t.Fatalf("post-cleanup tick %d: %v", i, err)
+		}
+	}
+	if _, _, deletes := readCounts(); deletes != 2 {
+		t.Fatalf("expected 2 deletes (initial disable + watchdog cleanup), got %d", deletes)
+	}
+}
+
+func TestIntelSyncStagesSnapshotBeforeApplyAndReportsError(t *testing.T) {
+	t.Setenv("AGENT_DATA_DIR", t.TempDir())
+	resetProtectionLogTestState()
+	_, _, _, _, readCounts, _ := setupFakeNft(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "198.51.100.22")
+	}))
+	defer srv.Close()
+	prevClient := intelHTTPClient
+	intelHTTPClient = srv.Client()
+	defer func() { intelHTTPClient = prevClient }()
+
+	prior := []string{"192.0.2.10"}
+	if err := saveProtectionIntelSnapshot(prior, nil); err != nil {
+		t.Fatal(err)
+	}
+	state := loadProtection()
+	state.RuntimeEnabled = true
+	state.Config = v2.ProtectionConfig{
+		Revision:       1,
+		Enabled:        true,
+		RuntimeEnabled: true,
+		Intel: &v2.ProtectionIntelConfig{
+			Enabled:           true,
+			SourceURL:         srv.URL + "/feed",
+			SyncIntervalHours: 6,
+		},
+	}
+	if err := saveProtection(state); err != nil {
+		t.Fatal(err)
+	}
+	// Directory at .tmp blocks staging even when running as root.
+	if err := os.Mkdir(protectionIntelListPath()+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	res := ProtectionSyncIntel()
+	if res.Status != v2.ProtectionStatusError {
+		t.Fatalf("expected staging failure error, got %+v", res)
+	}
+	if _, commits, _ := readCounts(); commits != 0 {
+		t.Fatalf("live nft must not change when snapshot staging fails, got commits=%d", commits)
+	}
+	v4, _, err := loadProtectionIntelSnapshot()
+	if err != nil || strings.Join(v4, ",") != "192.0.2.10" {
+		t.Fatalf("prior snapshot must remain intact: v4=%v err=%v", v4, err)
+	}
+	reports := PeekProtectionReports()
+	if len(reports) == 0 || reports[len(reports)-1].Intel == nil || reports[len(reports)-1].Intel.LastError == "" {
+		t.Fatalf("staging failure must enqueue error report, got %+v", reports)
+	}
+}
+
+func TestIntelSyncSharedFetchTimeoutAndSingleflight(t *testing.T) {
+	t.Run("shared fetch timeout across commit and feed", func(t *testing.T) {
+		sha := "abcdef1234567890abcdef1234567890abcdef12"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(80 * time.Millisecond)
+			if r.URL.Path == "/commits" {
+				fmt.Fprintf(w, `[{"sha":"%s"}]`, sha)
+				return
+			}
+			fmt.Fprintln(w, "192.0.2.1")
+		}))
+		defer srv.Close()
+
+		prevClient := intelHTTPClient
+		prevTimeout := intelFetchTimeout
+		intelHTTPClient = srv.Client()
+		intelFetchTimeout = 120 * time.Millisecond
+		defer func() {
+			intelHTTPClient = prevClient
+			intelFetchTimeout = prevTimeout
+		}()
+
+		_, err := fetchProtectionIntel(srv.URL+"/feed/{commit}", srv.URL+"/commits", 1)
+		if !errors.Is(err, context.DeadlineExceeded) && (err == nil || !strings.Contains(err.Error(), "deadline")) {
+			t.Fatalf("expected shared context deadline exceeded, got %v", err)
+		}
+	})
+
+	t.Run("concurrent sync coalesces on same revision", func(t *testing.T) {
+		t.Setenv("AGENT_DATA_DIR", t.TempDir())
+		resetProtectionLogTestState()
+		_, _, _, _, _, _ = setupFakeNft(t)
+
+		var hits atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if hits.Add(1) == 1 {
+				close(started)
+			}
+			<-release
+			fmt.Fprintln(w, "192.0.2.10")
+		}))
+		defer srv.Close()
+		prevClient := intelHTTPClient
+		intelHTTPClient = srv.Client()
+		defer func() { intelHTTPClient = prevClient }()
+
+		state := loadProtection()
+		state.RuntimeEnabled = true
+		state.Config = v2.ProtectionConfig{
+			Revision:       1,
+			Enabled:        true,
+			RuntimeEnabled: true,
+			Intel: &v2.ProtectionIntelConfig{
+				Enabled:           true,
+				SourceURL:         srv.URL + "/feed",
+				SyncIntervalHours: 6,
+			},
+		}
+		if err := saveProtection(state); err != nil {
+			t.Fatal(err)
+		}
+
+		resCh := make(chan v2.ProtectionResultParams, 2)
+		go func() { resCh <- ProtectionSyncIntel() }()
+		<-started
+		go func() { resCh <- ProtectionSyncIntel() }()
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+
+		r1 := <-resCh
+		r2 := <-resCh
+		if r1.Status != v2.ProtectionStatusOK || r2.Status != v2.ProtectionStatusOK {
+			t.Fatalf("expected both coalesced calls ok, got %+v and %+v", r1, r2)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("expected 1 upstream fetch for concurrent sync, got %d", got)
 		}
 	})
 }

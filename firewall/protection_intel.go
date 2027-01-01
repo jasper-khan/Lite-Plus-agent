@@ -3,6 +3,7 @@ package firewall
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -32,9 +33,17 @@ const (
 	intelSchedulerCheckPeriod = 10 * time.Minute
 )
 
+type intelSyncCall struct {
+	done chan struct{}
+	rev  uint64
+	res  v2.ProtectionResultParams
+}
+
 var (
+	intelFetchTimeout = intelHTTPTimeout
 	intelHTTPClient   = &http.Client{Timeout: intelHTTPTimeout}
-	intelSyncMu       sync.Mutex
+	intelSyncCallMu   sync.Mutex
+	intelSyncActive   *intelSyncCall
 	intelSchedMu      sync.Mutex
 	intelSchedStop    chan struct{}
 	intelSchedKey     string
@@ -154,9 +163,9 @@ func loadProtectionIntelSnapshot() (ipv4, ipv6 []string, err error) {
 	return parseIntelFeedBytes(raw, 0, intelMaxEntries)
 }
 
-func saveProtectionIntelSnapshot(ipv4, ipv6 []string) error {
+func stageProtectionIntelSnapshot(ipv4, ipv6 []string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(protectionIntelListPath()), 0o755); err != nil {
-		return err
+		return "", err
 	}
 	var b strings.Builder
 	for _, ip := range ipv4 {
@@ -169,9 +178,21 @@ func saveProtectionIntelSnapshot(ipv4, ipv6 []string) error {
 	}
 	tmp := protectionIntelListPath() + ".tmp"
 	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return "", err
+	}
+	return tmp, nil
+}
+
+func saveProtectionIntelSnapshot(ipv4, ipv6 []string) error {
+	tmp, err := stageProtectionIntelSnapshot(ipv4, ipv6)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, protectionIntelListPath())
+	if err := os.Rename(tmp, protectionIntelListPath()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func intelCleanupPendingLocked(state *persistedProtection) bool {
@@ -183,6 +204,11 @@ func intelCleanupPendingLocked(state *persistedProtection) bool {
 	}
 	if _, err := os.Stat(bootPath(protectionIntelBootFile)); err == nil {
 		return true
+	}
+	if runtime.GOOS == "linux" && protectionIntelDropin != "" {
+		if _, err := os.Stat(protectionIntelDropin); err == nil {
+			return true
+		}
 	}
 	meta := loadIntelMeta()
 	return meta.Status.Active || meta.AppliedFP != ""
@@ -317,9 +343,41 @@ func intelSyncDue(srcURL, commitURL string, interval time.Duration, now time.Tim
 }
 
 func ProtectionSyncIntel() v2.ProtectionResultParams {
-	intelSyncMu.Lock()
-	defer intelSyncMu.Unlock()
+	for {
+		opMu.Lock()
+		wantRev := loadProtection().Config.Revision
+		opMu.Unlock()
 
+		intelSyncCallMu.Lock()
+		if call := intelSyncActive; call != nil {
+			intelSyncCallMu.Unlock()
+			<-call.done
+			opMu.Lock()
+			curRev := loadProtection().Config.Revision
+			opMu.Unlock()
+			if curRev == call.rev {
+				return call.res
+			}
+			continue
+		}
+		call := &intelSyncCall{done: make(chan struct{}), rev: wantRev}
+		intelSyncActive = call
+		intelSyncCallMu.Unlock()
+
+		return func() (out v2.ProtectionResultParams) {
+			defer func() {
+				intelSyncCallMu.Lock()
+				call.res = out
+				close(call.done)
+				intelSyncActive = nil
+				intelSyncCallMu.Unlock()
+			}()
+			return runProtectionSyncIntel()
+		}()
+	}
+}
+
+func runProtectionSyncIntel() v2.ProtectionResultParams {
 	result := v2.ProtectionResultParams{Kind: v2.ProtectionKindSyncIntel}
 	if runtime.GOOS != "linux" {
 		result.Status = v2.ProtectionStatusUnsupported
@@ -368,8 +426,8 @@ func ProtectionSyncIntel() v2.ProtectionResultParams {
 	meta := loadIntelMeta()
 	meta.Status.Enabled = true
 	meta.Status.LastAttemptAt = now.Format(time.RFC3339Nano)
-	if fetchErr != nil {
-		meta.Status.LastError = truncateIntelErr(fetchErr.Error(), 320)
+	failSync := func(errMsg string) v2.ProtectionResultParams {
+		meta.Status.LastError = truncateIntelErr(errMsg, 320)
 		_ = saveIntelMeta(meta)
 		st := meta.Status
 		cfgRev := state.Config.Revision
@@ -383,32 +441,26 @@ func ProtectionSyncIntel() v2.ProtectionResultParams {
 		result.Error = meta.Status.LastError
 		result.Intel = &st
 		return result
+	}
+	if fetchErr != nil {
+		return failSync(fetchErr.Error())
+	}
+	tmpPath, err := stageProtectionIntelSnapshot(fetched.ipv4, fetched.ipv6)
+	if err != nil {
+		return failSync("保存情报快照失败: " + err.Error())
 	}
 	if err := applyProtectionIntelLocked(fetched.ipv4, fetched.ipv6, state.Config.Whitelist); err != nil {
-		meta.Status.LastError = truncateIntelErr(err.Error(), 320)
-		_ = saveIntelMeta(meta)
-		st := meta.Status
-		cfgRev := state.Config.Revision
-		opMu.Unlock()
-		enqueueProtectionReport(v2.ProtectionReportParams{
-			Kind:      v2.ProtectionKindReport,
-			Intel:     &st,
-			ConfigRev: cfgRev,
-		})
-		result.Status = v2.ProtectionStatusError
-		result.Error = meta.Status.LastError
-		result.Intel = &st
-		return result
+		_ = os.Remove(tmpPath)
+		return failSync(err.Error())
 	}
-	if err := saveProtectionIntelSnapshot(fetched.ipv4, fetched.ipv6); err != nil {
-		meta.Status.LastError = truncateIntelErr("保存情报快照失败: "+err.Error(), 320)
-		_ = saveIntelMeta(meta)
-		st := meta.Status
-		opMu.Unlock()
-		result.Status = v2.ProtectionStatusError
-		result.Error = meta.Status.LastError
-		result.Intel = &st
-		return result
+	if err := os.Rename(tmpPath, protectionIntelListPath()); err != nil {
+		_ = os.Remove(tmpPath)
+		if oldV4, oldV6, loadErr := loadProtectionIntelSnapshot(); loadErr == nil && (len(oldV4) > 0 || len(oldV6) > 0) {
+			_ = applyProtectionIntelLocked(oldV4, oldV6, state.Config.Whitelist)
+		} else {
+			_ = disableProtectionIntelLocked()
+		}
+		return failSync("提交情报快照失败: " + err.Error())
 	}
 	meta.SourceURL = srcURL
 	meta.CommitURL = commitURL
@@ -451,17 +503,19 @@ func fetchProtectionIntel(sourceURL, commitURL string, minEntries int) (fetchedI
 	if _, err := v2.NormalizeProtectionIntelConfig(&v2.ProtectionIntelConfig{SourceURL: sourceURL, CommitURL: commitURL}); err != nil {
 		return fetchedIntel{}, err
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), intelFetchTimeout)
+	defer cancel()
 	commit := ""
 	targetURL := sourceURL
 	if strings.Contains(sourceURL, "{commit}") && commitURL != "" {
-		resolved, err := resolveIntelCommit(commitURL)
+		resolved, err := resolveIntelCommit(ctx, commitURL)
 		if err != nil {
 			return fetchedIntel{}, fmt.Errorf("解析情报 commit 失败: %w", err)
 		}
 		commit = resolved
 		targetURL = strings.ReplaceAll(sourceURL, "{commit}", commit)
 	}
-	body, err := intelHTTPGet(targetURL)
+	body, err := intelHTTPGet(ctx, targetURL)
 	if err != nil {
 		return fetchedIntel{}, fmt.Errorf("下载情报黑名单失败: %w", err)
 	}
@@ -477,8 +531,8 @@ func fetchProtectionIntel(sourceURL, commitURL string, minEntries int) (fetchedI
 	}, nil
 }
 
-func intelHTTPGet(targetURL string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+func intelHTTPGet(ctx context.Context, targetURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -501,8 +555,8 @@ func intelHTTPGet(targetURL string) ([]byte, error) {
 	return data, nil
 }
 
-func resolveIntelCommit(commitURL string) (string, error) {
-	body, err := intelHTTPGet(commitURL)
+func resolveIntelCommit(ctx context.Context, commitURL string) (string, error) {
+	body, err := intelHTTPGet(ctx, commitURL)
 	if err != nil {
 		return "", err
 	}

@@ -129,6 +129,7 @@ func TestFailedBanDoesNotReportExecution(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
 	resetProtectionLogTestState()
+	setupFakeNft(t)
 	now := time.Now().UTC()
 	policy := v2.ProtectionPolicy{
 		ID: "p1", Enabled: true, Mode: v2.ProtectionModeEnforce, Protocol: "tcp", Port: "443",

@@ -130,9 +130,20 @@ func disableProtectionIntelLocked() error {
 			}
 		}
 	}
+	var rmErr error
+	for _, p := range []string{bootPath(protectionIntelBootFile), protectionIntelDropin} {
+		if p == "" {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) && rmErr == nil {
+			rmErr = err
+		}
+	}
+	if rmErr != nil {
+		intelNeedsCleanup = true
+		return fmt.Errorf("清理情报持久化规则失败: %v", rmErr)
+	}
 	intelNeedsCleanup = false
-	_ = os.Remove(bootPath(protectionIntelBootFile))
-	_ = os.Remove(protectionIntelDropin)
 	clearIntelAppliedMetaLocked()
 	return nil
 }

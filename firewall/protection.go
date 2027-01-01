@@ -41,6 +41,7 @@ var (
 	protectionEnableFailAt time.Time
 	protectionEnableDelay  time.Duration
 	lastProtectionBootFP   string
+	privilegedCheck        func() bool
 )
 
 type protectionOffense struct {
@@ -514,7 +515,7 @@ func restoreProtectionLocked(force bool) error {
 			if err := disableProtectionRuntimeLocked(state); err != nil {
 				return err
 			}
-		} else if lookPath("nft") && (intelTableLive() || intelCleanupPendingLocked(state)) {
+		} else if intelCleanupPendingLocked(state) || (lookPath("nft") && intelTableLive()) {
 			if err := disableProtectionIntelLocked(); err != nil {
 				return err
 			}
@@ -532,7 +533,7 @@ func restoreProtectionLocked(force bool) error {
 			if err := reconcileProtectionIntelLocked(state, false); err != nil {
 				logProtection("intel restore: %v", err)
 			}
-		} else if intelCleanupPendingLocked(state) {
+		} else if intelCleanupPendingLocked(state) || (lookPath("nft") && intelTableLive()) {
 			stopProtectionIntelScheduler()
 			if err := disableProtectionIntelLocked(); err != nil {
 				logProtection("intel cleanup: %v", err)
@@ -557,7 +558,7 @@ func restoreProtectionLocked(force bool) error {
 		}
 	} else {
 		stopProtectionIntelScheduler()
-		if lookPath("nft") && (intelTableLive() || intelCleanupPendingLocked(state)) {
+		if intelCleanupPendingLocked(state) || (lookPath("nft") && intelTableLive()) {
 			if err := disableProtectionIntelLocked(); err != nil {
 				logProtection("intel disable: %v", err)
 			}
@@ -813,9 +814,15 @@ func clearOffensesForTarget(state *persistedProtection, target string) {
 			p = p.Masked()
 			for key := range state.Offenses {
 				if strings.Contains(key, "/") {
+					if kp, err := netip.ParsePrefix(key); err == nil {
+						kp = kp.Masked()
+						if kp.Addr().Is4() == p.Addr().Is4() && !kp.Addr().Is4In6() && kp.Bits() >= p.Bits() && p.Contains(kp.Addr()) {
+							delete(state.Offenses, key)
+						}
+					}
 					continue
 				}
-				if addr, err := netip.ParseAddr(key); err == nil && addr.Is6() && !addr.Is4In6() && p.Contains(addr) {
+				if addr, err := netip.ParseAddr(key); err == nil && !addr.Is4In6() && addr.Is4() == p.Addr().Is4() && p.Contains(addr) {
 					delete(state.Offenses, key)
 				}
 			}

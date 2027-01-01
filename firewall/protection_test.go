@@ -307,6 +307,7 @@ func TestApplyProtectionConfigKeepsOneSSHD(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
 	resetProtectionLogTestState()
+	setupFakeNft(t)
 	got := ApplyProtectionConfig(v2.ProtectionConfig{
 		Revision: 1,
 		Whitelist: []string{"192.0.2.8"},
@@ -331,6 +332,7 @@ func TestApplyProtectionConfigAppliesWhitelistDespiteSSHDMismatch(t *testing.T) 
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
 	resetProtectionLogTestState()
+	setupFakeNft(t)
 	got := ApplyProtectionConfig(v2.ProtectionConfig{
 		Revision:  1,
 		Enabled:   true,
@@ -356,6 +358,7 @@ func TestApplyProtectionConfigDisablesRuntimeWhenMasterOff(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
 	resetProtectionLogTestState()
+	setupFakeNft(t)
 	on := ApplyProtectionConfig(v2.ProtectionConfig{Revision: 1, Enabled: true, RuntimeEnabled: true})
 	if on.Status != v2.ProtectionStatusOK {
 		t.Fatalf("%+v", on)
@@ -373,6 +376,7 @@ func TestApplyProtectionConfigDisablesRuntimeWhenMasterOff(t *testing.T) {
 func TestApplyProtectionConfigRejectsStaleRevision(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
+	setupFakeNft(t)
 	newer := ApplyProtectionConfig(v2.ProtectionConfig{Revision: 3, Enabled: true})
 	if newer.Status != v2.ProtectionStatusOK {
 		t.Fatalf("%+v", newer)
@@ -486,6 +490,7 @@ func TestProtectionLinuxAppliesTableInOneTransaction(t *testing.T) {
 func TestApplyProtectionConfigSkipsUnchangedRevision(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
+	setupFakeNft(t)
 	cfg := v2.ProtectionConfig{Revision: 2, Enabled: true, Whitelist: []string{}, Sources: []v2.ProtectionLogSource{}, Policies: []v2.ProtectionPolicy{}}
 	first := ApplyProtectionConfig(cfg)
 	if first.Status != v2.ProtectionStatusOK {
@@ -832,6 +837,7 @@ func TestProtectionBanFingerprintIncludesExpiry(t *testing.T) {
 func TestApplyProtectionConfigHonorsRuntimeOff(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
+	setupFakeNft(t)
 	on := ApplyProtectionConfig(v2.ProtectionConfig{Revision: 1, RuntimeEnabled: true, Enabled: true})
 	if on.Status != v2.ProtectionStatusOK {
 		t.Fatalf("%+v", on)
@@ -1019,6 +1025,7 @@ func TestProtectionPrunesExpiredMapsAndSourceStats(t *testing.T) {
 func TestWatchdogPrunesExpiredProtectionStateToDiskOnce(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_DATA_DIR", dir)
+	setupFakeNft(t)
 	logMu.Lock()
 	reportQueue = nil
 	logMu.Unlock()
@@ -1380,6 +1387,31 @@ func TestProtectionWithdrawWhitelistRestoresGroupBan(t *testing.T) {
 	}
 	if _, ok := active["192.0.2.99"]; ok {
 		t.Fatalf("revoked local ban 192.0.2.99 must not reappear: %+v", active)
+	}
+}
+
+func TestCIDRWhitelistClearsIPv6Prefix64AndIPv4Offenses(t *testing.T) {
+	now := time.Now().UTC()
+	state := &persistedProtection{
+		Offenses: map[string]protectionOffense{
+			"2001:db8:1:2::/64": {Count: 2, LastAt: now},
+			"2001:db8:1:3::9":   {Count: 1, LastAt: now},
+			"2001:db8:2:1::/64": {Count: 3, LastAt: now},
+			"10.0.0.5":          {Count: 2, LastAt: now},
+			"10.0.1.5":          {Count: 1, LastAt: now},
+		},
+	}
+	clearOffensesForTarget(state, "2001:db8:1::/48")
+	clearOffensesForTarget(state, "10.0.0.0/24")
+	for _, cleared := range []string{"2001:db8:1:2::/64", "2001:db8:1:3::9", "10.0.0.5"} {
+		if _, exists := state.Offenses[cleared]; exists {
+			t.Fatalf("expected offense %q cleared, got %+v", cleared, state.Offenses)
+		}
+	}
+	for _, kept := range []string{"2001:db8:2:1::/64", "10.0.1.5"} {
+		if _, exists := state.Offenses[kept]; !exists {
+			t.Fatalf("expected offense %q retained, got %+v", kept, state.Offenses)
+		}
 	}
 }
 

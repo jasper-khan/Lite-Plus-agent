@@ -100,6 +100,9 @@ func firewalldRuntimePresent() bool {
 }
 
 func privileged() bool {
+	if privilegedCheck != nil {
+		return privilegedCheck()
+	}
 	if os.Geteuid() == 0 {
 		return true
 	}
