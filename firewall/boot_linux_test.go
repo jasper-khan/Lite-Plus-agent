@@ -40,10 +40,13 @@ func TestNftTableScriptDropsHoleCoveredByAllow(t *testing.T) {
 		DefaultDeny6: true,
 		Rules: []v2.FirewallRule{
 			{ID: "in", Enabled: true, Action: "allow", Protocol: "tcp", Port: "32688", Stack: v2.FirewallStackV4, Origin: v2.FirewallOriginInbound},
+			{ID: "in6", Enabled: true, Action: "allow", Protocol: "tcp", Port: "32688", Stack: v2.FirewallStackV6, Origin: v2.FirewallOriginInbound},
 		},
 	}, []v2.FirewallHole{
 		{Protocol: "tcp", Port: "32688", Stack: v2.FirewallStackV4},
+		{Protocol: "tcp", Port: "32688", Stack: v2.FirewallStackV6},
 		{Protocol: "tcp", Port: "8443", Stack: v2.FirewallStackV4},
+		{Protocol: "tcp", Port: "8443", Stack: v2.FirewallStackV6},
 	})
 	want32688 := 0
 	want8443 := 0
@@ -106,7 +109,15 @@ func TestFirewallBootUnitFollowsHostFirewall(t *testing.T) {
 
 func TestFirewallBootScriptLoadsNftAndIptables(t *testing.T) {
 	script := firewallBootScript()
-	for _, want := range []string{"nft -f", "iptables-restore --noflush", "-I INPUT 1 -j", iptablesChain, nftTable} {
+	for _, want := range []string{
+		"nft -f",
+		`load_ipt iptables "$V4_FILE" iptables-restore`,
+		`load_ipt ip6tables "$V6_FILE" ip6tables-restore`,
+		`"$restore" --noflush`,
+		"-I INPUT 1 -j",
+		iptablesChain,
+		nftTable,
+	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("missing %q in %s", want, script)
 		}

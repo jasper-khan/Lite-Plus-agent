@@ -72,10 +72,10 @@ func TestProtectionApplyScriptNftCheckAndReplace(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustOccur(t, out, "saddr @"+protectionSetV4+" drop", 1)
-	mustOccur(t, out, "update @syn4_"+name, 1)
-	mustOccur(t, out, "update @syn6_"+name, 1)
-	mustOccur(t, out, "add @cl4_"+name, 1)
-	mustOccur(t, out, "add @cl6_"+name, 1)
+	mustHaveMeter(t, out, "syn4_"+name)
+	mustHaveMeter(t, out, "syn6_"+name)
+	mustHaveMeter(t, out, "cl4_"+name)
+	mustHaveMeter(t, out, "cl6_"+name)
 }
 
 func protectionAuditApplyScript(meter, connlimit bool, state *persistedProtection) string {
@@ -88,6 +88,16 @@ func mustOccur(t *testing.T, haystack, needle string, want int) {
 	t.Helper()
 	if got := strings.Count(haystack, needle); got != want {
 		t.Fatalf("%q count=%d want=%d\n%s", needle, got, want, haystack)
+	}
+}
+
+// mustHaveMeter asserts a meter is live in an `nft list` dump. Older nftables
+// prints "update @<name> { ... }" (syn) or "add @<name> { ... }" (connlimit);
+// v1.0.6+ prints "meter <name> size ... { ... }" for both.
+func mustHaveMeter(t *testing.T, haystack, needle string) {
+	t.Helper()
+	if strings.Count(haystack, "update @"+needle)+strings.Count(haystack, "add @"+needle)+strings.Count(haystack, "meter "+needle) == 0 {
+		t.Fatalf("meter %q missing from live table dump\n%s", needle, haystack)
 	}
 }
 
