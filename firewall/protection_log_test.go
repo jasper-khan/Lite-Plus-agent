@@ -345,3 +345,21 @@ func TestLiveProtectionSourcesKeepsOneSSHD(t *testing.T) {
 		t.Fatalf("no sshd: %+v", got)
 	}
 }
+
+func TestHostAllowedStripsPort(t *testing.T) {
+	if !hostAllowed("web.example.com:8443", "web.example.com") {
+		t.Fatal("host with port must match a bare filter")
+	}
+	if !hostAllowed("web.example.com", "web.example.com:8443") {
+		t.Fatal("bare host must match a filter with port")
+	}
+	if !hostAllowed("[::1]:8443", "[::1]") {
+		t.Fatal("bracketed ipv6 host with port must match")
+	}
+	if !hostAllowed("WEB.EXAMPLE.COM:8443", "web.example.com") {
+		t.Fatal("matching must stay case-insensitive after port strip")
+	}
+	if hostAllowed("evil.example.com:8443", "web.example.com") {
+		t.Fatal("a different host must not match")
+	}
+}

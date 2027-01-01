@@ -455,14 +455,45 @@ func sourceBinds(src v2.ProtectionLogSource, policy v2.ProtectionPolicy, rec pro
 }
 
 func hostAllowed(host, filter string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = stripHostPort(strings.ToLower(strings.TrimSpace(host)))
 	for _, item := range strings.Split(filter, ",") {
-		item = strings.ToLower(strings.TrimSpace(item))
+		item = stripHostPort(strings.ToLower(strings.TrimSpace(item)))
 		if item != "" && item == host {
 			return true
 		}
 	}
 	return false
+}
+
+// stripHostPort removes a trailing :port from log hosts ("web.example.com:8443")
+// and bracketed IPv6 literals ("[::1]:8443") so HostFilter matches regardless
+// of whether the engine logs the port.
+func stripHostPort(h string) string {
+	if strings.HasPrefix(h, "[") {
+		if i := strings.Index(h, "]"); i >= 0 {
+			if i+1 < len(h) && h[i+1] == ':' {
+				return h[:i+1]
+			}
+			return h
+		}
+	}
+	i := strings.LastIndex(h, ":")
+	if i > 0 && isDigits(h[i+1:]) {
+		return h[:i]
+	}
+	return h
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func maxPolicyWindow(policies []v2.ProtectionPolicy) time.Duration {

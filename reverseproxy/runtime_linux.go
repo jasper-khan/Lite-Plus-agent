@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
@@ -373,6 +374,7 @@ func (m *Manager) prepareEngineDirs(engine string) error {
 	}
 	m.chownDirsForCaddy(engine)
 	if engine == v2.ReverseProxyEngineCaddy {
+		m.prepareLogFile(m.caddyAccessLog())
 		return os.MkdirAll(m.opts.CaddySitesDir, 0o755)
 	}
 	if err := os.MkdirAll(m.opts.NginxConfDDir, 0o755); err != nil {
@@ -386,6 +388,33 @@ func (m *Manager) prepareEngineDirs(engine string) error {
 	}
 	lr := RenderNginxLogrotate(m.nginxAccessLog(), "www-data", "adm")
 	return writeFileAtomic(m.opts.NginxLogrotatePath, []byte(lr), 0o644)
+}
+
+// prepareLogFile runs before any `caddy validate`: validate executes as root
+// and would create the access log root-owned, permanently locking out the
+// unprivileged caddy service user. Creating it up front with caddy ownership
+// (and repairing root-owned leftovers) keeps first deploy and reloads working.
+func (m *Manager) prepareLogFile(path string) {
+	if m.opts.PrepareLogFile != nil {
+		m.opts.PrepareLogFile(path)
+		return
+	}
+	if os.Geteuid() != 0 {
+		return
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		if f, ferr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640); ferr == nil {
+			_ = f.Close()
+		}
+	}
+	if u, err := user.Lookup("caddy"); err == nil {
+		uid, uerr := strconv.Atoi(u.Uid)
+		gid, gerr := strconv.Atoi(u.Gid)
+		if uerr == nil && gerr == nil {
+			_ = os.Chown(path, uid, gid)
+		}
+	}
+	_ = os.Chmod(path, 0o640)
 }
 
 // Distro caddy packages run as the unprivileged caddy user: without this it
@@ -423,7 +452,32 @@ func (m *Manager) chownDirsForCaddy(engine string) {
 	}
 }
 
-func (m *Manager) exportCert(certKey, engine string) (crtPath, keyPath, notAfter string, err error) {
+// certCoversDomain: exact SAN/CN match or a single leftmost-label wildcard.
+func certCoversDomain(leaf *x509.Certificate, domain string) bool {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if d == "" {
+		return false
+	}
+	names := leaf.DNSNames
+	if len(names) == 0 && leaf.Subject.CommonName != "" {
+		names = []string{leaf.Subject.CommonName}
+	}
+	for _, name := range names {
+		name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
+		if name == d {
+			return true
+		}
+		if strings.HasPrefix(name, "*.") && strings.HasSuffix(d, name[1:]) {
+			rest := strings.TrimSuffix(d, name[1:])
+			if rest != "" && !strings.Contains(rest, ".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *Manager) exportCert(certKey, domain, engine string) (crtPath, keyPath, notAfter string, err error) {
 	certPEM, keyPEM, err := m.opts.CertReader(certKey)
 	if err != nil {
 		return "", "", "", err
@@ -432,11 +486,20 @@ func (m *Manager) exportCert(certKey, engine string) (crtPath, keyPath, notAfter
 	if err != nil {
 		return "", "", "", fmt.Errorf("证书与私钥不匹配: %w", err)
 	}
+	var leaf *x509.Certificate
 	if len(pair.Certificate) > 0 {
-		if leaf, perr := x509.ParseCertificate(pair.Certificate[0]); perr == nil {
-			notAfter = leaf.NotAfter.UTC().Format(time.RFC3339)
-		}
+		leaf, _ = x509.ParseCertificate(pair.Certificate[0])
 	}
+	if leaf == nil {
+		return "", "", "", fmt.Errorf("证书解析失败")
+	}
+	if leaf.NotAfter.Before(time.Now().UTC()) {
+		return "", "", "", fmt.Errorf("证书已于 %s 过期", leaf.NotAfter.UTC().Format("2006-01-02"))
+	}
+	if !certCoversDomain(leaf, domain) {
+		return "", "", "", fmt.Errorf("证书不覆盖站点域名 %s", domain)
+	}
+	notAfter = leaf.NotAfter.UTC().Format(time.RFC3339)
 	if err := os.MkdirAll(m.opts.CertExportDir, 0o750); err != nil {
 		return "", "", "", err
 	}
@@ -508,12 +571,21 @@ func (m *Manager) applyWithKind(cfg v2.ReverseProxyConfig, kind string) v2.Rever
 		return res
 	}
 	prev := m.loadState()
+	// 07: a stale or reordered dispatch must never roll the node back.
+	if kind == v2.ReverseProxyKindApply && cfg.Revision > 0 && prev.Config.Revision > cfg.Revision {
+		res.Status = v2.ReverseProxyStatusOK
+		res.Revision = prev.Config.Revision
+		return res
+	}
 	if !normalized.Enabled || len(normalized.Sites) == 0 {
+		var clearErr error
 		if prev.ActiveEngine != "" {
-			_ = m.clearManagedSites(prev.ActiveEngine)
+			clearErr = m.clearManagedSites(prev.ActiveEngine)
 		}
 		if normalized.Engine != "" && normalized.Engine != prev.ActiveEngine {
-			_ = m.clearManagedSites(normalized.Engine)
+			if err := m.clearManagedSites(normalized.Engine); err != nil && clearErr == nil {
+				clearErr = err
+			}
 		}
 		_ = m.saveState(persistedState{Config: normalized, ActiveEngine: normalized.Engine})
 		statuses := make([]v2.ReverseProxySiteStatus, 0, len(normalized.Sites))
@@ -523,10 +595,17 @@ func (m *Manager) applyWithKind(cfg v2.ReverseProxyConfig, kind string) v2.Rever
 			})
 		}
 		cap := m.probeCapabilityLocked()
-		res.Status = v2.ReverseProxyStatusOK
 		res.Engine = normalized.Engine
 		res.SiteStatuses = statuses
 		res.Capability = &cap
+		if clearErr != nil {
+			// 02: files were removed but the service may still serve the old
+			// config; reporting success would hide that.
+			res.Status = v2.ReverseProxyStatusError
+			res.Error = fmt.Sprintf("停用或清理托管站点未完成，服务可能仍在运行旧配置: %v", clearErr)
+			return res
+		}
+		res.Status = v2.ReverseProxyStatusOK
 		return res
 	}
 	if _, installed := m.lookPath(normalized.Engine); !installed {
@@ -535,15 +614,6 @@ func (m *Manager) applyWithKind(cfg v2.ReverseProxyConfig, kind string) v2.Rever
 		res.Error = fmt.Sprintf("节点尚未安装 %s，请先在「检测与安装」中按需安装", normalized.Engine)
 		res.Capability = &cap
 		return res
-	}
-	if prev.ActiveEngine != "" && prev.ActiveEngine != normalized.Engine {
-		if err := m.clearManagedSites(prev.ActiveEngine); err != nil {
-			cap := m.probeCapabilityLocked()
-			res.Status = v2.ReverseProxyStatusError
-			res.Error = fmt.Sprintf("清理旧引擎 %s 托管站点失败: %v", prev.ActiveEngine, err)
-			res.Capability = &cap
-			return res
-		}
 	}
 	if err := m.prepareEngineDirs(normalized.Engine); err != nil {
 		cap := m.probeCapabilityLocked()
@@ -555,6 +625,17 @@ func (m *Manager) applyWithKind(cfg v2.ReverseProxyConfig, kind string) v2.Rever
 	statuses := make([]v2.ReverseProxySiteStatus, 0, len(normalized.Sites))
 	rendered := make(map[string][]byte)
 	activePaths := make([]string, 0, len(normalized.Sites))
+	// 02: certs are exported before the engine transaction; snapshot them
+	// first so a failed apply restores the previously served material.
+	certPaths := make([]string, 0, len(normalized.Sites)*2)
+	for _, site := range normalized.Sites {
+		if !site.Enabled {
+			continue
+		}
+		crtPath, keyPath := m.certPaths(certKeyForSite(site))
+		certPaths = append(certPaths, crtPath, keyPath)
+	}
+	certBackup := snapshotFiles(certPaths)
 	for _, site := range normalized.Sites {
 		if !site.Enabled {
 			statuses = append(statuses, v2.ReverseProxySiteStatus{
@@ -563,7 +644,7 @@ func (m *Manager) applyWithKind(cfg v2.ReverseProxyConfig, kind string) v2.Rever
 			continue
 		}
 		certKey := certKeyForSite(site)
-		crtPath, keyPath, notAfter, cerr := m.exportCert(certKey, normalized.Engine)
+		crtPath, keyPath, notAfter, cerr := m.exportCert(certKey, site.Domain, normalized.Engine)
 		if cerr != nil {
 			if errors.Is(cerr, os.ErrNotExist) {
 				statuses = append(statuses, v2.ReverseProxySiteStatus{
@@ -598,12 +679,22 @@ func (m *Manager) applyWithKind(cfg v2.ReverseProxyConfig, kind string) v2.Rever
 		})
 	}
 	var applyErr error
-	if normalized.Engine == v2.ReverseProxyEngineCaddy {
-		applyErr = m.applyCaddyTxn(rendered)
+	if prev.ActiveEngine != "" && prev.ActiveEngine != normalized.Engine {
+		applyErr = m.applySwitch(prev.ActiveEngine, normalized.Engine, rendered, activePaths)
+	} else if normalized.Engine == v2.ReverseProxyEngineCaddy {
+		applyErr = m.applyCaddyTxn(rendered, true)
 	} else {
-		applyErr = m.applyNginxTxn(rendered, activePaths)
+		applyErr = m.applyNginxTxn(rendered, activePaths, true)
 	}
 	if applyErr != nil {
+		restoreFiles(certBackup)
+		// 02: the requested change is not live; per-site "active" would lie.
+		for i := range statuses {
+			if statuses[i].Status == v2.ReverseProxySiteActive {
+				statuses[i].Status = v2.ReverseProxySiteError
+				statuses[i].Error = "应用失败已回滚，节点仍运行上一版配置"
+			}
+		}
 		cap := m.probeCapabilityLocked()
 		res.Status = v2.ReverseProxyStatusError
 		res.Error = applyErr.Error()
@@ -624,6 +715,8 @@ type fileBackup struct {
 	existed bool
 	data    []byte
 	mode    os.FileMode
+	uid     int
+	gid     int
 }
 
 func snapshotFiles(paths []string) map[string]fileBackup {
@@ -639,7 +732,11 @@ func snapshotFiles(paths []string) map[string]fileBackup {
 			out[p] = fileBackup{existed: false}
 			continue
 		}
-		out[p] = fileBackup{existed: true, data: data, mode: fi.Mode().Perm()}
+		uid, gid := 0, 0
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			uid, gid = int(st.Uid), int(st.Gid)
+		}
+		out[p] = fileBackup{existed: true, data: data, mode: fi.Mode().Perm(), uid: uid, gid: gid}
 	}
 	return out
 }
@@ -647,11 +744,33 @@ func snapshotFiles(paths []string) map[string]fileBackup {
 func restoreFiles(backups map[string]fileBackup) {
 	for path, b := range backups {
 		if b.existed {
-			_ = writeFileAtomic(path, b.data, b.mode)
+			if err := writeFileAtomic(path, b.data, b.mode); err == nil {
+				_ = os.Chown(path, b.uid, b.gid)
+			}
 		} else {
 			_ = os.Remove(path)
 		}
 	}
+}
+
+// writePreservingMeta keeps a pre-existing file's owner and mode (e.g. a 0600
+// Caddyfile) so appending managed imports never widens read access.
+func writePreservingMeta(path string, data []byte, mode os.FileMode) error {
+	orig := mode
+	uid, gid := -1, -1
+	if fi, err := os.Stat(path); err == nil {
+		orig = fi.Mode().Perm()
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			uid, gid = int(st.Uid), int(st.Gid)
+		}
+	}
+	if err := writeFileAtomic(path, data, orig); err != nil {
+		return err
+	}
+	if uid >= 0 {
+		_ = os.Chown(path, uid, gid)
+	}
+	return nil
 }
 
 func (m *Manager) managedSiteFiles(engine string) []string {
@@ -696,6 +815,12 @@ func (m *Manager) clearManagedSites(engine string) error {
 	if _, ok := m.lookPath(engine); !ok || !m.serviceActive(engine) {
 		return nil
 	}
+	return m.reloadEngineValidated(engine)
+}
+
+// reloadEngineValidated validates then reloads a running engine so a file
+// change takes effect (or is confirmed still loadable after a restore).
+func (m *Manager) reloadEngineValidated(engine string) error {
 	if engine == v2.ReverseProxyEngineCaddy {
 		if _, err := m.runCmd(rpCmdTimeout, nil, "caddy", "validate", "--config", m.opts.CaddyfilePath, "--adapter", "caddyfile"); err != nil {
 			return err
@@ -709,7 +834,60 @@ func (m *Manager) clearManagedSites(engine string) error {
 	return m.reloadNginxConfirmed()
 }
 
-func (m *Manager) applyCaddyTxn(rendered map[string][]byte) error {
+// activateEngine reloads a running engine or starts it when it has sites to
+// serve. Shared by the apply transactions and the engine-switch flow.
+func (m *Manager) activateEngine(engine string, hasSites bool) error {
+	if m.serviceActive(engine) {
+		if engine == v2.ReverseProxyEngineCaddy {
+			if out, err := m.runCmd(rpCmdTimeout, nil, "systemctl", "reload", "caddy"); err != nil {
+				return fmt.Errorf("Caddy 重载失败: %v (%s)", err, firstLine(out))
+			}
+			return nil
+		}
+		return m.reloadNginxConfirmed()
+	}
+	if !hasSites {
+		return nil
+	}
+	if out, err := m.runCmd(rpCmdTimeout, nil, "systemctl", "enable", "--now", engine); err != nil {
+		if sout, serr := m.runCmd(rpCmdTimeout, nil, "systemctl", "start", engine); serr != nil {
+			return fmt.Errorf("%s 启动失败: %v (%s / %s)", engine, serr, firstLine(out), firstLine(sout))
+		}
+	}
+	return nil
+}
+
+// applySwitch switches engines as one transaction: validate the new engine's
+// config before touching the old one, and restore the old engine if the new
+// one cannot take over, so a failed switch never leaves both engines down.
+func (m *Manager) applySwitch(oldEngine, newEngine string, rendered map[string][]byte, activePaths []string) error {
+	var validateErr error
+	if newEngine == v2.ReverseProxyEngineCaddy {
+		validateErr = m.applyCaddyTxn(rendered, false)
+	} else {
+		validateErr = m.applyNginxTxn(rendered, activePaths, false)
+	}
+	if validateErr != nil {
+		return validateErr
+	}
+	oldBackup := snapshotFiles(m.managedSiteFiles(oldEngine))
+	if err := m.clearManagedSites(oldEngine); err != nil {
+		restoreFiles(oldBackup)
+		_ = m.reloadEngineValidated(oldEngine)
+		return fmt.Errorf("清理旧引擎 %s 托管站点失败: %w", oldEngine, err)
+	}
+	if err := m.activateEngine(newEngine, len(rendered) > 0); err != nil {
+		for p := range rendered {
+			_ = os.Remove(p)
+		}
+		restoreFiles(oldBackup)
+		_ = m.reloadEngineValidated(oldEngine)
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) applyCaddyTxn(rendered map[string][]byte, activate bool) error {
 	commonText, err := RenderCaddyCommon(m.caddyAccessLog())
 	if err != nil {
 		return err
@@ -765,28 +943,23 @@ func (m *Manager) applyCaddyTxn(rendered map[string][]byte) error {
 		}
 	}
 	if caddyfileChanged {
-		if err := writeFileAtomic(m.opts.CaddyfilePath, []byte(nextCaddyfile), 0o644); err != nil {
+		if err := writePreservingMeta(m.opts.CaddyfilePath, []byte(nextCaddyfile), 0o644); err != nil {
 			return rollback(fmt.Errorf("更新 Caddyfile 失败: %w", err))
 		}
 	}
 	if out, err := m.runCmd(rpCmdTimeout, nil, "caddy", "validate", "--config", m.opts.CaddyfilePath, "--adapter", "caddyfile"); err != nil {
 		return rollback(fmt.Errorf("Caddy 配置校验失败: %s", firstLine(out)))
 	}
-	if wasActive {
-		if out, err := m.runCmd(rpCmdTimeout, nil, "systemctl", "reload", "caddy"); err != nil {
-			return rollback(fmt.Errorf("Caddy 重载失败: %v (%s)", err, firstLine(out)))
-		}
-	} else if len(rendered) > 0 {
-		if out, err := m.runCmd(rpCmdTimeout, nil, "systemctl", "enable", "--now", "caddy"); err != nil {
-			if sout, serr := m.runCmd(rpCmdTimeout, nil, "systemctl", "start", "caddy"); serr != nil {
-				return rollback(fmt.Errorf("Caddy 启动失败: %v (%s / %s)", serr, firstLine(out), firstLine(sout)))
-			}
-		}
+	if !activate {
+		return nil
+	}
+	if err := m.activateEngine(v2.ReverseProxyEngineCaddy, len(rendered) > 0); err != nil {
+		return rollback(err)
 	}
 	return nil
 }
 
-func (m *Manager) applyNginxTxn(rendered map[string][]byte, activePaths []string) error {
+func (m *Manager) applyNginxTxn(rendered map[string][]byte, activePaths []string, activate bool) error {
 	commonText, err := RenderNginxCommon(m.nginxAccessLog(), true)
 	if err != nil {
 		return err
@@ -856,16 +1029,11 @@ func (m *Manager) applyNginxTxn(rendered map[string][]byte, activePaths []string
 			}
 		}
 	}
-	if wasActive {
-		if err := m.reloadNginxConfirmed(); err != nil {
-			return rollback(fmt.Errorf("Nginx 重载失败: %w", err))
-		}
-	} else if len(rendered) > 0 {
-		if out, err := m.runCmd(rpCmdTimeout, nil, "systemctl", "enable", "--now", "nginx"); err != nil {
-			if sout, serr := m.runCmd(rpCmdTimeout, nil, "systemctl", "start", "nginx"); serr != nil {
-				return rollback(fmt.Errorf("Nginx 启动失败: %v (%s / %s)", serr, firstLine(out), firstLine(sout)))
-			}
-		}
+	if !activate {
+		return nil
+	}
+	if err := m.activateEngine(v2.ReverseProxyEngineNginx, len(rendered) > 0); err != nil {
+		return rollback(err)
 	}
 	return nil
 }

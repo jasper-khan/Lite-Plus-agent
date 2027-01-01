@@ -3,6 +3,7 @@
 package reverseproxy
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -25,14 +26,22 @@ import (
 
 func makeTestCertPair(t *testing.T, domain string, notAfter time.Time) ([]byte, []byte) {
 	t.Helper()
+	return makeTestCertPairSANs(t, notAfter, domain)
+}
+
+func makeTestCertPairSANs(t *testing.T, notAfter time.Time, sans ...string) ([]byte, []byte) {
+	t.Helper()
+	if len(sans) == 0 {
+		t.Fatal("at least one SAN required")
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: domain},
-		DNSNames:     []string{domain},
+		Subject:      pkix.Name{CommonName: sans[0]},
+		DNSNames:     append([]string(nil), sans...),
 		NotBefore:    time.Now().UTC().Add(-time.Hour),
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -341,8 +350,12 @@ func TestCaddyImportsIdempotentAndRollbackOnValidateOrReloadFailure(t *testing.T
 	failValidate = false
 	failReload = true
 	reloadsBefore := reloads
-	if res := m.Apply(badCfg); res.Status != v2.ReverseProxyStatusError {
-		t.Fatalf("expected reload error, got %+v", res)
+	reloadRes := m.Apply(badCfg)
+	if reloadRes.Status != v2.ReverseProxyStatusError {
+		t.Fatalf("expected reload error, got %+v", reloadRes)
+	}
+	if len(reloadRes.SiteStatuses) != 1 || reloadRes.SiteStatuses[0].Status != v2.ReverseProxySiteError {
+		t.Fatalf("site must not claim active after a failed reload: %+v", reloadRes.SiteStatuses)
 	}
 	if reloads-reloadsBefore < 2 {
 		t.Fatalf("expected failed reload + rollback reload, reloads delta=%d", reloads-reloadsBefore)
@@ -355,7 +368,7 @@ func TestCaddyImportsIdempotentAndRollbackOnValidateOrReloadFailure(t *testing.T
 
 func TestNginxRenderValidationReloadConfirmAndRollback(t *testing.T) {
 	m, _, certs := newIsolatedManager(t)
-	crt, key := makeTestCertPair(t, "web.example.com", time.Now().UTC().Add(30*24*time.Hour))
+	crt, key := makeTestCertPairSANs(t, time.Now().UTC().Add(30*24*time.Hour), "web.example.com", "cdn.example.com")
 	certs["web.example.com"] = struct{ crt, key []byte }{crt, key}
 
 	missingInclude := false
@@ -541,5 +554,263 @@ func TestRenderedLogFormatsMatchProtectionParser(t *testing.T) {
 	}
 	if nrec.IP != "203.0.113.8" || nrec.DestAddr != "192.0.2.1" || nrec.ServerPort != 443 || nrec.Host != "web.example.com" || nrec.Path != "/.git/config" || nrec.Status != 404 || nrec.PeerAddr != "173.245.48.10" {
 		t.Fatalf("unexpected nginx record: %+v", nrec)
+	}
+}
+
+func applyRunCmdStub(m *Manager, validateFail *bool) {
+	m.opts.LookPath = func(name string) (string, bool) {
+		return "/usr/bin/" + name, name == v2.ReverseProxyEngineCaddy || name == "systemctl"
+	}
+	m.opts.RunCmd = func(_ time.Duration, _ []string, name string, args ...string) (string, error) {
+		if name == "systemctl" && len(args) == 2 && args[0] == "is-active" {
+			return "active", nil
+		}
+		if name == "caddy" && len(args) > 0 && args[0] == "validate" {
+			if validateFail != nil && *validateFail {
+				return "Error: bad config", errors.New("exit 1")
+			}
+			return "Valid configuration", nil
+		}
+		return "", nil
+	}
+}
+
+func TestApplyRejectsStaleRevision(t *testing.T) {
+	m, _, certs := newIsolatedManager(t)
+	crt, key := makeTestCertPair(t, "app.example.com", time.Now().UTC().Add(30*24*time.Hour))
+	certs["example.com"] = struct{ crt, key []byte }{crt, key}
+	applyRunCmdStub(m, nil)
+	site := v2.ReverseProxySite{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:8001", ListenPort: 443, CertKey: "example.com"}
+	rev2 := v2.ReverseProxyConfig{Revision: 2, Enabled: true, Engine: v2.ReverseProxyEngineCaddy, Sites: []v2.ReverseProxySite{site}}
+	if res := m.Apply(rev2); res.Status != v2.ReverseProxyStatusOK {
+		t.Fatalf("rev2 apply failed: %+v", res)
+	}
+	older := rev2
+	older.Revision = 1
+	older.Sites = []v2.ReverseProxySite{{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:9999", ListenPort: 443, CertKey: "example.com"}}
+	res := m.Apply(older)
+	if res.Status != v2.ReverseProxyStatusOK {
+		t.Fatalf("stale apply must be acknowledged ok, got %+v", res)
+	}
+	if res.Revision != 2 {
+		t.Fatalf("stale apply must report the current revision, got %d", res.Revision)
+	}
+	content, err := os.ReadFile(m.caddySitePath("app.example.com"))
+	if err != nil || !strings.Contains(string(content), "127.0.0.1:8001") {
+		t.Fatalf("stale apply must not touch site files: %v %s", err, string(content))
+	}
+	if st := m.loadState(); st.Config.Revision != 2 {
+		t.Fatalf("persisted revision regressed: %+v", st.Config)
+	}
+}
+
+func TestCaddyLogFilePreparedAndCaddyfileModePreserved(t *testing.T) {
+	m, root, certs := newIsolatedManager(t)
+	var prepared []string
+	m.opts.PrepareLogFile = func(p string) { prepared = append(prepared, p) }
+	crt, key := makeTestCertPair(t, "app.example.com", time.Now().UTC().Add(30*24*time.Hour))
+	certs["example.com"] = struct{ crt, key []byte }{crt, key}
+	caddyfile := filepath.Join(root, "preexisting", "Caddyfile")
+	m.opts.CaddyfilePath = caddyfile
+	if err := os.MkdirAll(filepath.Dir(caddyfile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caddyfile, []byte("existing.example.net {\n\treverse_proxy 127.0.0.1:1\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	applyRunCmdStub(m, nil)
+	cfg := v2.ReverseProxyConfig{Revision: 1, Enabled: true, Engine: v2.ReverseProxyEngineCaddy, Sites: []v2.ReverseProxySite{
+		{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:8001", ListenPort: 443, CertKey: "example.com"},
+	}}
+	res := m.Apply(cfg)
+	if res.Status != v2.ReverseProxyStatusOK {
+		t.Fatalf("apply failed: %+v", res)
+	}
+	if len(prepared) != 1 || prepared[0] != m.caddyAccessLog() {
+		t.Fatalf("caddy access log must be prepared with caddy ownership before validate: %v", prepared)
+	}
+	fi, err := os.Stat(caddyfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("pre-existing Caddyfile mode expanded: %o", fi.Mode().Perm())
+	}
+}
+
+func TestDisableClearFailureIsReported(t *testing.T) {
+	m, _, certs := newIsolatedManager(t)
+	crt, key := makeTestCertPair(t, "app.example.com", time.Now().UTC().Add(30*24*time.Hour))
+	certs["example.com"] = struct{ crt, key []byte }{crt, key}
+	reloadOK := true
+	m.opts.LookPath = func(name string) (string, bool) {
+		return "/usr/bin/" + name, name == v2.ReverseProxyEngineCaddy || name == "systemctl"
+	}
+	m.opts.RunCmd = func(_ time.Duration, _ []string, name string, args ...string) (string, error) {
+		if name == "systemctl" && len(args) == 2 && args[0] == "is-active" {
+			return "active", nil
+		}
+		if name == "caddy" && len(args) > 0 && args[0] == "validate" {
+			return "Valid configuration", nil
+		}
+		if name == "systemctl" && len(args) == 2 && args[0] == "reload" {
+			if !reloadOK {
+				return "reload error", errors.New("exit 1")
+			}
+			return "", nil
+		}
+		return "", nil
+	}
+	cfg := v2.ReverseProxyConfig{Revision: 1, Enabled: true, Engine: v2.ReverseProxyEngineCaddy, Sites: []v2.ReverseProxySite{
+		{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:8001", ListenPort: 443, CertKey: "example.com"},
+	}}
+	if res := m.Apply(cfg); res.Status != v2.ReverseProxyStatusOK {
+		t.Fatalf("initial apply failed: %+v", res)
+	}
+	reloadOK = false
+	dis := cfg
+	dis.Revision = 2
+	dis.Enabled = false
+	res := m.Apply(dis)
+	if res.Status != v2.ReverseProxyStatusError {
+		t.Fatalf("disable with failed clear must not report ok: %+v", res)
+	}
+	if res.Error == "" {
+		t.Fatal("disable failure must explain the risk")
+	}
+	if st := m.loadState(); st.Config.Enabled {
+		t.Fatal("desired disabled state must still persist for retry")
+	}
+}
+
+func TestEngineSwitchValidatesBeforeClearingOld(t *testing.T) {
+	m, _, certs := newIsolatedManager(t)
+	crt, key := makeTestCertPair(t, "app.example.com", time.Now().UTC().Add(30*24*time.Hour))
+	certs["app.example.com"] = struct{ crt, key []byte }{crt, key}
+	failNginxSyntax := false
+	m.opts.LookPath = func(name string) (string, bool) {
+		return "/usr/bin/" + name, slices.Contains([]string{v2.ReverseProxyEngineCaddy, v2.ReverseProxyEngineNginx, "systemctl", "pgrep"}, name)
+	}
+	m.opts.RunCmd = func(_ time.Duration, _ []string, name string, args ...string) (string, error) {
+		switch {
+		case name == "systemctl" && len(args) == 2 && args[0] == "is-active":
+			if args[1] == v2.ReverseProxyEngineCaddy {
+				return "active", nil
+			}
+			return "inactive", nil
+		case name == "caddy" && len(args) > 0 && args[0] == "validate":
+			return "Valid configuration", nil
+		case name == "nginx" && len(args) == 1 && args[0] == "-t":
+			if failNginxSyntax {
+				return "nginx: configuration file test failed", errors.New("exit 1")
+			}
+			return "syntax is ok", nil
+		case name == "nginx" && len(args) == 1 && args[0] == "-T":
+			return fmt.Sprintf("# configuration file %s:\n", m.nginxSitePath("app.example.com")), nil
+		default:
+			return "", nil
+		}
+	}
+	caddyCfg := v2.ReverseProxyConfig{Revision: 1, Enabled: true, Engine: v2.ReverseProxyEngineCaddy, Sites: []v2.ReverseProxySite{
+		{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:8001", ListenPort: 443, CertKey: "app.example.com"},
+	}}
+	if res := m.Apply(caddyCfg); res.Status != v2.ReverseProxyStatusOK {
+		t.Fatalf("caddy apply failed: %+v", res)
+	}
+	// A switch whose new engine fails validation must leave the old engine intact.
+	failNginxSyntax = true
+	switchCfg := v2.ReverseProxyConfig{Revision: 2, Enabled: true, Engine: v2.ReverseProxyEngineNginx, Sites: []v2.ReverseProxySite{
+		{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:8002", ListenPort: 443, CertKey: "app.example.com"},
+	}}
+	res := m.Apply(switchCfg)
+	if res.Status != v2.ReverseProxyStatusError {
+		t.Fatalf("switch with bad nginx config must fail: %+v", res)
+	}
+	if _, err := os.Stat(m.caddySitePath("app.example.com")); err != nil {
+		t.Fatalf("old caddy site must survive a failed switch: %v", err)
+	}
+	if _, err := os.Stat(m.nginxSitePath("app.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("failed switch must not leave the new site file: %v", err)
+	}
+	// A valid switch clears the old engine and activates the new one.
+	failNginxSyntax = false
+	res = m.Apply(switchCfg)
+	if res.Status != v2.ReverseProxyStatusOK {
+		t.Fatalf("valid switch failed: %+v", res)
+	}
+	if _, err := os.Stat(m.caddySitePath("app.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("old engine sites must be cleared after a successful switch: %v", err)
+	}
+	if _, err := os.Stat(m.nginxSitePath("app.example.com")); err != nil {
+		t.Fatalf("new site file missing after switch: %v", err)
+	}
+	if st := m.loadState(); st.ActiveEngine != v2.ReverseProxyEngineNginx {
+		t.Fatalf("active engine not switched: %+v", st)
+	}
+}
+
+func TestExportedCertMustCoverDomainAndBeUnexpired(t *testing.T) {
+	m, _, certs := newIsolatedManager(t)
+	crtOther, keyOther := makeTestCertPair(t, "other.example.com", time.Now().UTC().Add(30*24*time.Hour))
+	certs["other.example.com"] = struct{ crt, key []byte }{crtOther, keyOther}
+	crtOld, keyOld := makeTestCertPair(t, "app.example.com", time.Now().UTC().Add(-24*time.Hour))
+	certs["expired"] = struct{ crt, key []byte }{crtOld, keyOld}
+	applyRunCmdStub(m, nil)
+	cfg := v2.ReverseProxyConfig{Revision: 1, Enabled: true, Engine: v2.ReverseProxyEngineCaddy, Sites: []v2.ReverseProxySite{
+		{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:8001", ListenPort: 443, CertKey: "other.example.com"},
+		{ID: "s2", Enabled: true, Domain: "live.example.com", Upstream: "127.0.0.1:8002", ListenPort: 443, CertKey: "expired"},
+	}}
+	res := m.Apply(cfg)
+	if len(res.SiteStatuses) != 2 {
+		t.Fatalf("expected two site statuses: %+v", res)
+	}
+	if res.SiteStatuses[0].Status != v2.ReverseProxySiteError || !strings.Contains(res.SiteStatuses[0].Error, "不覆盖") {
+		t.Fatalf("uncovered cert must fail the site: %+v", res.SiteStatuses[0])
+	}
+	if res.SiteStatuses[1].Status != v2.ReverseProxySiteError || !strings.Contains(res.SiteStatuses[1].Error, "过期") {
+		t.Fatalf("expired cert must fail the site: %+v", res.SiteStatuses[1])
+	}
+	if _, err := os.Stat(m.caddySitePath("app.example.com")); !os.IsNotExist(err) {
+		t.Fatalf("site with invalid cert must not be rendered: %v", err)
+	}
+}
+
+func TestCertFilesRollBackWithFailedApply(t *testing.T) {
+	m, _, certs := newIsolatedManager(t)
+	crtA, keyA := makeTestCertPair(t, "app.example.com", time.Now().UTC().Add(30*24*time.Hour))
+	certs["example.com"] = struct{ crt, key []byte }{crtA, keyA}
+	failValidate := false
+	applyRunCmdStub(m, &failValidate)
+	cfg := v2.ReverseProxyConfig{Revision: 1, Enabled: true, Engine: v2.ReverseProxyEngineCaddy, Sites: []v2.ReverseProxySite{
+		{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:8001", ListenPort: 443, CertKey: "example.com"},
+	}}
+	if res := m.Apply(cfg); res.Status != v2.ReverseProxyStatusOK {
+		t.Fatalf("initial apply failed: %+v", res)
+	}
+	crtB, keyB := makeTestCertPair(t, "app.example.com", time.Now().UTC().Add(60*24*time.Hour))
+	certs["example.com"] = struct{ crt, key []byte }{crtB, keyB}
+	failValidate = true
+	cfg2 := cfg
+	cfg2.Revision = 2
+	cfg2.Sites = []v2.ReverseProxySite{{ID: "s1", Enabled: true, Domain: "app.example.com", Upstream: "127.0.0.1:9999", ListenPort: 443, CertKey: "example.com"}}
+	res := m.Apply(cfg2)
+	if res.Status != v2.ReverseProxyStatusError {
+		t.Fatalf("expected validate failure: %+v", res)
+	}
+	if len(res.SiteStatuses) != 1 || res.SiteStatuses[0].Status != v2.ReverseProxySiteError {
+		t.Fatalf("site must not claim active after a failed apply: %+v", res.SiteStatuses)
+	}
+	crtPath, keyPath := m.certPaths("example.com")
+	gotCrt, err := os.ReadFile(crtPath)
+	if err != nil || !bytes.Equal(gotCrt, crtA) {
+		t.Fatalf("cert file must roll back to previously served material: %v", err)
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil || !bytes.Equal(gotKey, keyA) {
+		t.Fatalf("key file must roll back to previously served material: %v", err)
+	}
+	site, err := os.ReadFile(m.caddySitePath("app.example.com"))
+	if err != nil || !strings.Contains(string(site), "127.0.0.1:8001") {
+		t.Fatalf("site file must keep the last working config: %v %s", err, string(site))
 	}
 }

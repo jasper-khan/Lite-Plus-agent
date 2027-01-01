@@ -33,6 +33,7 @@ type Options struct {
 	CertReader         func(certKey string) (certPEM, keyPEM []byte, err error)
 	ChownKey           func(path, engine string)
 	ChownDir           func(path string, groupWrite bool)
+	PrepareLogFile     func(path string)
 	ReloadPollInterval time.Duration
 }
 
