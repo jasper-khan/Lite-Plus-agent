@@ -3,6 +3,7 @@ package coreadapter
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -452,8 +453,8 @@ func TestListenNetwork(t *testing.T) {
 	if got := listenNetwork("0.0.0.0:443"); got != "tcp4" {
 		t.Fatalf("v4 network %s", got)
 	}
-	if got := listenNetwork("[::]:443"); got != "tcp6" {
-		t.Fatalf("v6 network %s", got)
+	if got := listenNetwork("[::]:443"); got != "tcp" {
+		t.Fatalf("v6 wildcard must stay dual-stack so a collapsed front accepts IPv4, got %q", got)
 	}
 }
 
@@ -483,4 +484,36 @@ func pingTCP(t *testing.T, network, addr string) error {
 		return fmt.Errorf("echo %q", buf[:n])
 	}
 	return nil
+}
+
+func TestFrontWildcardV6AcceptsIPv4(t *testing.T) {
+	ln, err := listenFront("[::]:0")
+	if err != nil {
+		t.Skip("no ipv6 wildcard listen")
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("pong"))
+			_ = conn.Close()
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := net.Dial("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(addr.Port)))
+	if err != nil {
+		t.Fatalf("collapsed wildcard front must accept IPv4: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		t.Fatalf("front IPv4 round trip: %v", err)
+	}
+	if string(buf) != "pong" {
+		t.Fatalf("front IPv4 got %q", buf)
+	}
 }
