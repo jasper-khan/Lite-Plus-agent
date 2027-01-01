@@ -169,6 +169,17 @@ func TestNftAttachScriptFlushesBeforeRules(t *testing.T) {
 	}
 }
 
+func TestNftChainBodyRendersOneRulePerSource(t *testing.T) {
+	body := nftPlusChainBody(v2.FirewallIntent{Rules: []v2.FirewallRule{{
+		ID: "web", Enabled: true, Action: "allow", Protocol: "tcp", Port: "443",
+		Stack: v2.FirewallStackV4, Source: "203.0.113.7/32,198.51.100.0/24",
+	}}}, nil)
+	if !strings.Contains(body, "ip saddr 203.0.113.7/32 tcp dport 443 accept") ||
+		!strings.Contains(body, "ip saddr 198.51.100.0/24 tcp dport 443 accept") {
+		t.Fatalf("each whitelist entry must render its own nft rule:\n%s", body)
+	}
+}
+
 func TestNftQuotedTokensQuotesColonInComment(t *testing.T) {
 	tokens := nftRuleTokens(v2.FirewallRule{
 		ID:       "KbAJgCJ5u1E19ehO",

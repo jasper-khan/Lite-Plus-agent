@@ -12,19 +12,37 @@ func sourceFitsStack(source, stack string) bool {
 	if source == "" {
 		return true
 	}
-	host := source
-	if i := strings.Index(source, "/"); i >= 0 {
-		host = source[:i]
+	for _, part := range splitSourceEntries(source) {
+		host := part
+		if i := strings.Index(part, "/"); i >= 0 {
+			host = part[:i]
+		}
+		ip := net.ParseIP(strings.TrimSpace(host))
+		if ip == nil {
+			return false
+		}
+		is4 := ip.To4() != nil
+		if stack == v2.FirewallStackV6 {
+			if is4 {
+				return false
+			}
+		} else if !is4 {
+			return false
+		}
 	}
-	ip := net.ParseIP(strings.TrimSpace(host))
-	if ip == nil {
-		return false
+	return true
+}
+
+// splitSourceEntries splits a comma (or whitespace) separated source list.
+// A single entry yields a one-element slice; an empty source yields nil.
+func splitSourceEntries(source string) []string {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return nil
 	}
-	is4 := ip.To4() != nil
-	if stack == v2.FirewallStackV6 {
-		return !is4
-	}
-	return is4
+	return strings.FieldsFunc(source, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
 }
 
 func ruleAppliesToStack(rule v2.FirewallRule, stack string) bool {
@@ -55,8 +73,23 @@ func eachStackedRule(rule v2.FirewallRule, fn func(v2.FirewallRule)) {
 		if !stackAllowed(stack) || !ruleAppliesToStack(rule, stack) {
 			continue
 		}
+		base := rule
+		base.Stack = stack
+		eachSourcedRule(base, fn)
+	}
+}
+
+// eachSourcedRule fans a multi-entry source whitelist out to one callback per
+// entry so every backend renders one rule per source.
+func eachSourcedRule(rule v2.FirewallRule, fn func(v2.FirewallRule)) {
+	entries := splitSourceEntries(rule.Source)
+	if len(entries) == 0 {
+		fn(rule)
+		return
+	}
+	for _, entry := range entries {
 		next := rule
-		next.Stack = stack
+		next.Source = entry
 		fn(next)
 	}
 }

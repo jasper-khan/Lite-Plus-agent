@@ -180,7 +180,7 @@ func TestRollbackClearsOwnedRules(t *testing.T) {
 	if !strings.Contains(textLinux, "iptablesPlusLive(") || !strings.Contains(textLinux, `iptablesPlusInputLive("ip6tables")`) {
 		t.Fatal("iptables live check must cover ipv6 INPUT jump as well as ipv4")
 	}
-	if !strings.Contains(textLinux, "ruleAppliesToStack(") {
+	if !strings.Contains(string(stackRule), "ruleAppliesToStack(") {
 		t.Fatal("plus allow rules must stay on the stack declared on the rule")
 	}
 	if !strings.Contains(textLinux, "eachStackedRule(") {

@@ -79,3 +79,42 @@ func TestEachStackedRuleKeepsDeclaredStack(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceFitsStackChecksEveryEntry(t *testing.T) {
+	if !sourceFitsStack("203.0.113.7,198.51.100.0/24", v2.FirewallStackV4) {
+		t.Fatal("all-v4 source list must fit v4")
+	}
+	if sourceFitsStack("203.0.113.7,2001:db8::1", v2.FirewallStackV4) {
+		t.Fatal("one v6 entry must disqualify the list for v4")
+	}
+	if !sourceFitsStack("2001:db8::1,2001:db8:2::/48", v2.FirewallStackV6) {
+		t.Fatal("all-v6 source list must fit v6")
+	}
+	if sourceFitsStack("2001:db8::1,203.0.113.7", v2.FirewallStackV6) {
+		t.Fatal("one v4 entry must disqualify the list for v6")
+	}
+	if sourceFitsStack("203.0.113.7,not-an-ip", v2.FirewallStackV4) {
+		t.Fatal("unparseable entry must disqualify the list")
+	}
+}
+
+func TestEachSourcedRuleFansOutWhitelist(t *testing.T) {
+	rule := v2.FirewallRule{ID: "web", Action: "allow", Protocol: "tcp", Port: "443", Stack: v2.FirewallStackV4, Source: "203.0.113.7, 198.51.100.0/24"}
+	var sources []string
+	eachSourcedRule(rule, func(next v2.FirewallRule) {
+		sources = append(sources, next.Source)
+		if next.ID != "web" || next.Port != "443" {
+			t.Fatalf("expansion must keep rule fields: %+v", next)
+		}
+	})
+	if len(sources) != 2 || sources[0] != "203.0.113.7" || sources[1] != "198.51.100.0/24" {
+		t.Fatalf("expected one callback per source entry, got %v", sources)
+	}
+	sources = nil
+	eachSourcedRule(v2.FirewallRule{ID: "any", Action: "allow", Protocol: "tcp", Port: "443", Stack: v2.FirewallStackV4}, func(next v2.FirewallRule) {
+		sources = append(sources, next.Source)
+	})
+	if len(sources) != 1 || sources[0] != "" {
+		t.Fatalf("unsourced rule must yield a single unsourced callback, got %v", sources)
+	}
+}

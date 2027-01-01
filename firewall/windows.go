@@ -62,8 +62,15 @@ func (windowsBackend) apply(intent v2.FirewallIntent, holes []v2.FirewallHole) e
 		if !stackAllowed(rule.Stack) {
 			continue
 		}
-		if err := addWindowsRule(rule); err != nil {
-			return err
+		var addErr error
+		eachSourcedRule(rule, func(next v2.FirewallRule) {
+			if addErr != nil {
+				return
+			}
+			addErr = addWindowsRule(next)
+		})
+		if addErr != nil {
+			return addErr
 		}
 	}
 	if intent.DefaultDeny4 || intent.DefaultDeny6 {

@@ -938,13 +938,15 @@ func applyIptablesFamily(bin, stack string, intent v2.FirewallIntent, holes []v2
 		}
 	}
 	for _, rule := range enabledRules(intent) {
-		if !ruleAppliesToStack(rule, stack) {
-			continue
-		}
-		next := rule
-		next.Stack = stack
-		if err := add(iptablesArgs(next)...); err != nil {
-			return err
+		var addErr error
+		eachStackedRule(rule, func(next v2.FirewallRule) {
+			if addErr != nil || next.Stack != stack {
+				return
+			}
+			addErr = add(iptablesArgs(next)...)
+		})
+		if addErr != nil {
+			return addErr
 		}
 	}
 	deny := (stack == v2.FirewallStackV4 && intent.DefaultDeny4) || (stack == v2.FirewallStackV6 && intent.DefaultDeny6)
