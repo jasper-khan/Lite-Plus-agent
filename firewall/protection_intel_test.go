@@ -774,3 +774,23 @@ func TestIntelSyncSharedFetchTimeoutAndSingleflight(t *testing.T) {
 		}
 	})
 }
+
+func TestIntelApplyPersistsBootBeforeKernel(t *testing.T) {
+	raw, err := os.ReadFile("protection_intel_linux.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	fn := text[strings.Index(text, "func applyProtectionIntelLocked("):]
+	if end := strings.Index(fn, "\nfunc "); end > 0 {
+		fn = fn[:end]
+	}
+	writeAt := strings.Index(fn, "os.WriteFile(boot")
+	kernelAt := strings.Index(fn, `runCmdStdin(cmdTimeout, script, "nft", "-f", "-")`)
+	if writeAt < 0 || kernelAt < 0 || writeAt > kernelAt {
+		t.Fatal("boot rules must be written before the kernel table so a failed write cannot leave kernel and disk diverged")
+	}
+	if !strings.Contains(fn, "os.WriteFile(boot, prevBoot") {
+		t.Fatal("a failed kernel submit must restore the previous boot rules")
+	}
+}

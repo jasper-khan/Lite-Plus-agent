@@ -102,14 +102,23 @@ func applyProtectionIntelLocked(ipv4, ipv6, whitelist []string) error {
 	if err := nftSyntaxErr(script); err != nil {
 		return fmt.Errorf("情报 nft -c 检查失败: %v", err)
 	}
+	boot := bootPath(protectionIntelBootFile)
+	if err := os.MkdirAll(filepath.Dir(boot), 0o755); err != nil {
+		return err
+	}
+	// Persist boot rules before touching the kernel: a failed write must not
+	// leave the kernel on the new list while disk keeps the old one.
+	prevBoot, prevErr := os.ReadFile(boot)
+	if err := os.WriteFile(boot, []byte(script), 0o600); err != nil {
+		return err
+	}
 	if _, err := runCmdStdin(cmdTimeout, script, "nft", "-f", "-"); err != nil {
+		if prevErr == nil {
+			_ = os.WriteFile(boot, prevBoot, 0o600)
+		} else {
+			_ = os.Remove(boot)
+		}
 		return fmt.Errorf("提交情报防护表失败: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(statePath()), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(bootPath(protectionIntelBootFile), []byte(script), 0o600); err != nil {
-		return err
 	}
 	if st, err := os.Stat(nftablesDropinDir); err == nil && st.IsDir() {
 		_ = os.WriteFile(protectionIntelDropin, []byte(script), 0o644)
