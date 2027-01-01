@@ -26,6 +26,7 @@ func StartNodemgtRuntime(configFile string) {
 		}
 		return nil
 	})
+	nodemgtruntime.SetCertUpdatedHook(HandleReverseProxyCertUpdated)
 }
 
 func vlessReverseAvailable() bool {

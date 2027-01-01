@@ -44,11 +44,12 @@ func currentV2PullCapabilities() ([]string, map[string]int) {
 	versions := map[string]int{
 		v2.CapabilityFirewall:          v2.FirewallVersion,
 		v2.CapabilityServiceProtection: v2.ServiceProtectionVersion,
+		v2.CapabilityReverseProxy:      v2.ReverseProxyVersion,
 	}
 	if vlessReverseAvailable() {
 		caps = append(caps, v2.CapabilityVLESSReverse)
 	}
-	caps = append(caps, v2.CapabilityFirewall, v2.CapabilityServiceProtection)
+	caps = append(caps, v2.CapabilityFirewall, v2.CapabilityServiceProtection, v2.CapabilityReverseProxy)
 	return caps, versions
 }
 
@@ -468,6 +469,8 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 		return processFirewallEvent(conn, method, params)
 	case v2.MethodAgentProtectionPrecheck, v2.MethodAgentProtectionUpgrade, v2.MethodAgentProtectionApplyConfig, v2.MethodAgentProtectionBan, v2.MethodAgentProtectionUnban, v2.MethodAgentProtectionGroupSnapshot, v2.MethodAgentProtectionPreview, v2.MethodAgentProtectionSyncIntel:
 		return processProtectionEvent(conn, method, params)
+	case v2.MethodAgentReverseProxyPrecheck, v2.MethodAgentReverseProxyInstall, v2.MethodAgentReverseProxyApply:
+		return processReverseProxyEvent(conn, method, params)
 	case v2.MethodAgentMessage, v2.MethodAgentEvent:
 		log.Printf("received v2 %s: %+v", method, params)
 		return true

@@ -176,6 +176,26 @@ func notifyLiveInbounds(live bool) {
 	}
 }
 
+var certUpdatedHook atomic.Value
+
+func SetCertUpdatedHook(fn func(string)) {
+	certUpdatedHook.Store(fn)
+}
+
+func notifyCertUpdated(domain string) {
+	v := certUpdatedHook.Load()
+	if fn, ok := v.(func(string)); ok && fn != nil {
+		go fn(domain)
+	}
+}
+
+func CurrentCertStore() *certstore.Store {
+	if global == nil {
+		return nil
+	}
+	return global.certs
+}
+
 func coresHaveLiveInbounds(cores []coreadapter.Core) bool {
 	for _, core := range cores {
 		if core != nil && core.LiveInbounds() {
@@ -293,6 +313,7 @@ func (r *Runtime) HandleControl(params any, eventID string) bool {
 					status, lastErr = "failed", err.Error()
 				}
 			}
+			notifyCertUpdated(p.Domain)
 		} else {
 			status, lastErr = "failed", err.Error()
 		}
