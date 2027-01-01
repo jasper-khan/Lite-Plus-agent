@@ -126,7 +126,10 @@ var detectOverlappingWildcard = probeOverlappingWildcard
 func probeOverlappingWildcard(v4network string) []string {
 	switch strings.ToLower(strings.TrimSpace(v4network)) {
 	case "udp", "udp4", "udp6":
-		return probeOverlappingPacket("udp4", "udp6")
+		// The cores listen on "::" with a dual-stack socket (v6only=0), so the
+		// probe must bind "udp" too; a v6-only "udp6" socket never overlaps
+		// IPv4 and would always report the pair as coexisting.
+		return probeOverlappingPacket("udp4", "udp")
 	default:
 		network := strings.TrimSpace(v4network)
 		if network == "" {
