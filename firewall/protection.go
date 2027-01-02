@@ -1117,7 +1117,7 @@ func applyRevokeResets(state *persistedProtection, revoked map[string]v2.Protect
 		if prev.IsZero() || next.After(prev) {
 			state.Config.CounterResetAt[ip] = rev.ResetAt
 			clearOffensesForTarget(state, ip)
-	resetProtectionCounters(ip)
+			resetProtectionCounters(ip)
 		}
 	}
 	rememberResets(state.Config.CounterResetAt)

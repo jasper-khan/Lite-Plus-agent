@@ -1608,7 +1608,7 @@ func targetFingerprint(payload json.RawMessage) string {
 		DialStack         string              `json:"dial_stack"`
 		XrayDoH           []string            `json:"xray_doh,omitempty"`
 		TrafficMultiplier *float64            `json:"traffic_multiplier,omitempty"`
-		Inbounds        []struct {
+		Inbounds          []struct {
 			ID           string `json:"id"`
 			Core         string `json:"core"`
 			Listen       string `json:"listen"`
