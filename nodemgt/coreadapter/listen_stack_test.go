@@ -453,8 +453,8 @@ func TestListenNetwork(t *testing.T) {
 	if got := listenNetwork("0.0.0.0:443"); got != "tcp4" {
 		t.Fatalf("v4 network %s", got)
 	}
-	if got := listenNetwork("[::]:443"); got != "tcp6" {
-		t.Fatalf("v6 network %s", got)
+	if got := listenNetwork("[::]:443"); got != "tcp" {
+		t.Fatalf("v6 wildcard must stay dual-stack so a collapsed front accepts IPv4, got %q", got)
 	}
 }
 
