@@ -2,6 +2,7 @@ package reverseproxy
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,13 +39,16 @@ type Options struct {
 }
 
 type persistedState struct {
-	Config       v2.ReverseProxyConfig `json:"config"`
-	ActiveEngine string                `json:"active_engine,omitempty"`
+	Config           v2.ReverseProxyConfig       `json:"config"`
+	ActiveEngine     string                      `json:"active_engine,omitempty"`
+	LastError        string                      `json:"last_error,omitempty"`
+	LastSiteStatuses []v2.ReverseProxySiteStatus `json:"last_site_statuses,omitempty"`
 }
 
 type Manager struct {
-	mu   sync.Mutex
-	opts Options
+	mu       sync.Mutex
+	opts     Options
+	memState *persistedState
 }
 
 func defaultStatePath() string {
@@ -109,19 +113,81 @@ func NewManager(opts Options) *Manager {
 	return &Manager{opts: opts}
 }
 
-func (m *Manager) loadState() persistedState {
-	raw, err := os.ReadFile(m.opts.StatePath)
-	if err != nil || len(raw) == 0 {
-		return persistedState{}
+func cloneState(st persistedState) persistedState {
+	if st.Config.Sites != nil {
+		st.Config.Sites = append([]v2.ReverseProxySite(nil), st.Config.Sites...)
 	}
-	var st persistedState
-	if json.Unmarshal(raw, &st) != nil {
-		return persistedState{}
+	if st.LastSiteStatuses != nil {
+		st.LastSiteStatuses = append([]v2.ReverseProxySiteStatus(nil), st.LastSiteStatuses...)
 	}
 	return st
 }
 
+func (m *Manager) loadState() persistedState {
+	var disk persistedState
+	diskOK := false
+	raw, err := os.ReadFile(m.opts.StatePath)
+	if err == nil && len(raw) > 0 {
+		if json.Unmarshal(raw, &disk) == nil {
+			diskOK = true
+		}
+	}
+	if m.memState != nil {
+		if !diskOK || (m.memState.Config.Revision >= disk.Config.Revision && m.memState.LastError != "" && disk.LastError == "") {
+			return cloneState(*m.memState)
+		}
+	}
+	if diskOK {
+		return disk
+	}
+	return persistedState{}
+}
+
+func (m *Manager) recordFailureLocked(prev persistedState, errMsg string, statuses []v2.ReverseProxySiteStatus) {
+	if prev.Config.Revision == 0 {
+		return
+	}
+	next := cloneState(prev)
+	next.LastError = errMsg
+	if len(statuses) > 0 {
+		next.LastSiteStatuses = append([]v2.ReverseProxySiteStatus(nil), statuses...)
+	} else if len(next.LastSiteStatuses) > 0 {
+		for i := range next.LastSiteStatuses {
+			if next.LastSiteStatuses[i].Status == v2.ReverseProxySiteActive {
+				next.LastSiteStatuses[i].Status = v2.ReverseProxySiteError
+				next.LastSiteStatuses[i].Error = errMsg
+			}
+		}
+	}
+	cp := cloneState(next)
+	m.memState = &cp
+	if err := m.saveState(next); err != nil {
+		m.memState = &cp
+	}
+}
+
+func (m *Manager) checkStateWritable() error {
+	if fi, err := os.Stat(m.opts.StatePath); err == nil && fi.IsDir() {
+		return errors.New("反向代理状态路径不可写（目标是目录）")
+	}
+	dir := filepath.Dir(m.opts.StatePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".lite-plus-state-check-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	_ = tmp.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
 func (m *Manager) saveState(st persistedState) error {
+	if fi, err := os.Stat(m.opts.StatePath); err == nil && fi.IsDir() {
+		return errors.New("反向代理状态路径不可写（目标是目录）")
+	}
 	if err := os.MkdirAll(filepath.Dir(m.opts.StatePath), 0o700); err != nil {
 		return err
 	}
@@ -129,7 +195,12 @@ func (m *Manager) saveState(st persistedState) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(m.opts.StatePath, raw, 0o600)
+	if err := writeFileAtomic(m.opts.StatePath, raw, 0o600); err != nil {
+		return err
+	}
+	cp := cloneState(st)
+	m.memState = &cp
+	return nil
 }
 
 func (m *Manager) caddyAccessLog() string {
