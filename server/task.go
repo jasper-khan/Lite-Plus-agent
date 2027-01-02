@@ -55,6 +55,10 @@ func icmpPing(target string, timeout time.Duration) (float64, error) {
 	pinger.Count = 1
 	pinger.Timeout = timeout
 	pinger.SetPrivileged(true)
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+		// Use CS0 (TrafficClass=0) on IPv6 ICMP probes to avoid drops on strict paths.
+		pinger.SetTrafficClass(0)
+	}
 	err = pinger.Run()
 	if err != nil {
 		return -1, err

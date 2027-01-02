@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,7 +21,6 @@ import (
 	monitoring "github.com/nuomiiiii/lite-agent/monitoring/unit"
 	"github.com/nuomiiiii/lite-agent/nodemgt/coreadapter"
 	nodemgtruntime "github.com/nuomiiiii/lite-agent/nodemgt/runtime"
-	"github.com/nuomiiiii/lite-agent/relocate"
 	"github.com/nuomiiiii/lite-agent/runtimeconfig"
 	"github.com/nuomiiiii/lite-agent/server"
 	"github.com/nuomiiiii/lite-agent/update"
@@ -59,12 +59,6 @@ var RootCmd = &cobra.Command{
 		if _, err := applySavedAgentToken(); err != nil {
 			return fmt.Errorf("load saved node token: %w", err)
 		}
-		if relocated, err := relocate.RelocateIfNeeded(); err != nil {
-			log.Println("layout relocation failed; continuing on the current path:", err)
-		} else if relocated {
-			log.Println("layout relocation handed off to Lite-Plus-agent")
-			os.Exit(0)
-		}
 		runtimeconfig.Initialize(runtimeconfig.State{
 			MonthRotate:         flags.MonthRotate,
 			MonthRotateTime:     flags.MonthRotateTime,
@@ -82,23 +76,24 @@ var RootCmd = &cobra.Command{
 		go func() {
 			<-stopCtx.Done()
 			log.Printf("shutting down gracefully...")
-			netstatic.Stop()
+			if err := netstatic.Stop(); err != nil {
+				log.Printf("netstatic: failed to save on shutdown: %v", err)
+			}
 			os.Exit(0)
 		}()
 
+		netstatic.SetSaveFilePath(netstatic.PathForConfig(flags.ConfigFile))
+		netstatic.SetNicFilter(monitoring.ShouldIncludeNic)
+
 		if flags.MonthRotate != 0 {
-			err := netstatic.StartOrContinue()
-			if err != nil {
+			netstatic.SetResetClock(flags.MonthRotate, flags.MonthRotateTime, flags.MonthRotateTimezone)
+			if err := netstatic.StartOrContinue(); err != nil {
 				log.Println("Failed to start netstatic monitoring:", err)
 			}
-			nics, err := monitoring.InterfaceList()
-			if err != nil {
-				log.Println("Failed to get interface list for netstatic:", err)
-			}
-			err = netstatic.SetNewConfig(netstatic.NetStaticConfig{
-				Nics: nics,
-			})
-			if err != nil {
+			// 清空磁盘旧快照里的固定网卡列表，统一改由动态 nicFilter 按实时配置过滤
+			if err := netstatic.SetNewConfig(netstatic.NetStaticConfig{
+				Nics: []string{},
+			}); err != nil {
 				log.Println("Failed to set netstatic config:", err)
 			}
 		}
@@ -117,6 +112,9 @@ var RootCmd = &cobra.Command{
 			log.Printf("Using system default DNS resolver")
 		}
 
+		if strings.TrimSpace(flags.DiskTotal) != "" && !monitoring.IsValidByteSize(flags.DiskTotal) {
+			log.Printf("[WARN] Invalid --disk-total value %q; ignoring disk total override", flags.DiskTotal)
+		}
 		nodemgtruntime.SetLiveInboundsHook(setProxyMemoryMode)
 		server.StartNodemgtRuntime(flags.ConfigFile)
 		diskList, err := monitoring.DiskList()
@@ -195,8 +193,8 @@ func loadEffectiveConfig(cmd *cobra.Command, config *pkg_flags.Config) error {
 }
 
 func validateRuntimeConfig(config *pkg_flags.Config) error {
-	if config.Interval <= 0 {
-		return fmt.Errorf("invalid reporting interval %v: expected a value greater than 0", config.Interval)
+	if math.IsNaN(config.Interval) || math.IsInf(config.Interval, 0) || config.Interval <= 0 {
+		return fmt.Errorf("invalid reporting interval %v: expected a finite value greater than 0", config.Interval)
 	}
 	if config.ReconnectInterval <= 0 {
 		return fmt.Errorf("invalid reconnect interval %d: expected a value greater than 0", config.ReconnectInterval)
@@ -294,6 +292,10 @@ func init() {
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableCompression, "disable-compression", false, "Disable v2 gzip/permessage-deflate compression")
 	RootCmd.PersistentFlags().StringVar(&flags.PreferIPVersion, "prefer-ip-version", "", "Prefer IP version for dashboard connections: 4 or 6")
 	RootCmd.PersistentFlags().StringVar(&flags.NodemgtUDPProbe, "nodemgt-udp-probe", "", "UDP echo host:port for node-management health probes")
+	RootCmd.PersistentFlags().BoolVar(&flags.CgroupCPU, "cgroup-cpu", false, "Read Linux container CPU usage and quota cores from cgroup v1/v2")
+	RootCmd.PersistentFlags().BoolVar(&flags.CgroupMemory, "cgroup-memory", false, "Read Linux container memory limit and usage from cgroup v1/v2")
+	RootCmd.PersistentFlags().StringVar(&flags.ZFSPools, "zfs-pools", "", "Comma-separated ZFS pool names to include in disk capacity")
+	RootCmd.PersistentFlags().StringVar(&flags.DiskTotal, "disk-total", "", "Override reported total disk capacity (e.g. 20G, 500GiB, or bytes)")
 	RootCmd.PersistentFlags().ParseErrorsWhitelist.UnknownFlags = true
 }
 

@@ -91,7 +91,7 @@ func TestInboundPublicFrontsProbesOverlap(t *testing.T) {
 		return []string{"::"}
 	}
 	fronts := inboundPublicFronts(InboundSpec{Port: 443, SettingsJSON: `{"stack":"dual"}`}, "127.0.0.1:9", "shadowsocks", nil, true)
-	if len(fronts) != 1 || !strings.Contains(fronts[0].Addr, "::") {
+	if len(fronts) != 1 || !fronts[0].DualStack || !strings.Contains(fronts[0].Addr, "::") {
 		t.Fatalf("overlap probe fronts %+v", fronts)
 	}
 }
@@ -453,8 +453,8 @@ func TestListenNetwork(t *testing.T) {
 	if got := listenNetwork("0.0.0.0:443"); got != "tcp4" {
 		t.Fatalf("v4 network %s", got)
 	}
-	if got := listenNetwork("[::]:443"); got != "tcp" {
-		t.Fatalf("v6 wildcard must stay dual-stack so a collapsed front accepts IPv4, got %q", got)
+	if got := listenNetwork("[::]:443"); got != "tcp6" {
+		t.Fatalf("v6 network %s", got)
 	}
 }
 
@@ -487,7 +487,7 @@ func pingTCP(t *testing.T, network, addr string) error {
 }
 
 func TestFrontWildcardV6AcceptsIPv4(t *testing.T) {
-	ln, err := listenFront("[::]:0")
+	ln, err := listenFrontSpec("[::]:0", true)
 	if err != nil {
 		t.Skip("no ipv6 wildcard listen")
 	}

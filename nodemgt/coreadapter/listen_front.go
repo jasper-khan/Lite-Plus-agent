@@ -1,7 +1,9 @@
 package coreadapter
 
 import (
+	"context"
 	"net"
+	"syscall"
 )
 
 func listenNetwork(addr string) string {
@@ -17,11 +19,31 @@ func listenNetwork(addr string) string {
 	if ip.To4() != nil {
 		return "tcp4"
 	}
-	// "tcp" keeps [::] dual-stack so a collapsed wildcard front still
-	// accepts IPv4; "tcp6" would refuse IPv4 connections.
-	return "tcp"
+	return "tcp6"
+}
+
+func listenFrontSpec(addr string, dualStack bool) (net.Listener, error) {
+	if dualStack {
+		return net.Listen("tcp", addr)
+	}
+	return listenFront(addr)
 }
 
 func listenFront(addr string) (net.Listener, error) {
-	return net.Listen(listenNetwork(addr), addr)
+	network := listenNetwork(addr)
+	if network != "tcp6" {
+		return net.Listen(network, addr)
+	}
+	lc := net.ListenConfig{
+		Control: func(network, address string, conn syscall.RawConn) error {
+			var sockErr error
+			if err := conn.Control(func(fd uintptr) {
+				sockErr = setIPv6Only(fd)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	return lc.Listen(context.Background(), network, addr)
 }

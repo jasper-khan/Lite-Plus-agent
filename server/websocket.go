@@ -367,6 +367,7 @@ func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
 		}
 		return nil, err
 	}
+	conn.SetReadLimit(16 << 20)
 
 	return ws.NewSafeConn(conn), nil
 }

@@ -1,36 +1,51 @@
 package firewall
 
 import (
-	"net"
+	"net/netip"
 	"strings"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
 
+func parseRuleSource(source string) (netip.Addr, bool) {
+	if source == "" {
+		return netip.Addr{}, false
+	}
+	var addr netip.Addr
+	if strings.Contains(source, "/") {
+		pfx, err := netip.ParsePrefix(source)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		addr = pfx.Addr()
+	} else {
+		parsed, err := netip.ParseAddr(source)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		addr = parsed
+	}
+	if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
 func sourceFitsStack(source, stack string) bool {
-	source = strings.TrimSpace(source)
 	if source == "" {
 		return true
 	}
-	for _, part := range splitSourceEntries(source) {
-		host := part
-		if i := strings.Index(part, "/"); i >= 0 {
-			host = part[:i]
-		}
-		ip := net.ParseIP(strings.TrimSpace(host))
-		if ip == nil {
-			return false
-		}
-		is4 := ip.To4() != nil
-		if stack == v2.FirewallStackV6 {
-			if is4 {
-				return false
-			}
-		} else if !is4 {
+	if source != strings.TrimSpace(source) {
+		return false
+	}
+	entries := splitSourceEntries(source)
+	for _, entry := range entries {
+		addr, ok := parseRuleSource(entry)
+		if !ok || addr.Is6() != (stack == v2.FirewallStackV6) {
 			return false
 		}
 	}
-	return true
+	return len(entries) > 0
 }
 
 // splitSourceEntries splits a comma (or whitespace) separated source list.
