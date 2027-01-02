@@ -453,8 +453,8 @@ func TestListenNetwork(t *testing.T) {
 	if got := listenNetwork("0.0.0.0:443"); got != "tcp4" {
 		t.Fatalf("v4 network %s", got)
 	}
-	if got := listenNetwork("[::]:443"); got != "tcp" {
-		t.Fatalf("v6 wildcard must stay dual-stack so a collapsed front accepts IPv4, got %q", got)
+	if got := listenNetwork("[::]:443"); got != "tcp6" {
+		t.Fatalf("v6 network %s", got)
 	}
 }
 
@@ -515,5 +515,41 @@ func TestFrontWildcardV6AcceptsIPv4(t *testing.T) {
 	}
 	if string(buf) != "pong" {
 		t.Fatalf("front IPv4 got %q", buf)
+	}
+}
+
+func TestFrontV6OnlyRefusesIPv4(t *testing.T) {
+	ln, err := listenFrontSpec("[::]:0", false)
+	if err != nil {
+		t.Skip("no ipv6 wildcard listen")
+	}
+	defer ln.Close()
+	addr := ln.Addr().(*net.TCPAddr)
+	conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(addr.Port)), 2*time.Second)
+	if err == nil {
+		conn.Close()
+		t.Fatalf("v6-only front must refuse IPv4, dial succeeded")
+	}
+	// The same front must still serve IPv6.
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte("pong6"))
+		_ = conn.Close()
+	}()
+	v6conn, err := net.Dial("tcp6", net.JoinHostPort("::1", strconv.Itoa(addr.Port)))
+	if err != nil {
+		t.Fatalf("v6-only front must still accept IPv6: %v", err)
+	}
+	defer v6conn.Close()
+	_ = v6conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(v6conn, buf); err != nil {
+		t.Fatalf("v6-only front IPv6 round trip: %v", err)
+	}
+	if string(buf) != "pong6" {
+		t.Fatalf("v6-only front got %q", buf)
 	}
 }
